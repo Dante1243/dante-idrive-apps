@@ -17,13 +17,17 @@
  *   flaps   2F 610C 03 <0..100, 100 = OFFEN>             "Ansteuerposition der Luftklappen", read 22 630C
  *           or, where the DME has the two LIN flaps instead:
  *           2F 6013 / 6014 03 <0..100 %>                 "Sollwertvorgabe Klappe", read 22 6213 / 6214
- *   pump    2F 6106 03 <% x 81.92, 10..93 %>             "Tastverhaeltnis Wasserpumpe Ladeluftkuehler", read 22 6306
- *           or 2F 6111 03 <0..250>                       "Soll Umdrehungszahl der Pumpe" (the LIN pump), read 22 6311
- *   fan     2F 6109 03 <% x 2.56, 0..99.6 %>             "Sollwertvorgabe fuer E-Luefter LIN", read 22 6309
- *           or 2F 60DA 03 <% x 655.36>                   "Tastverhaeltnis intelligenter E-Luefter", read 22 62DA
+ *   pump    2F 6106 03 <% x 81.92, 10..93 %>             "Tastverhaeltnis Wasserpumpe Ladeluftkuehler", read 22 6306 / 6506
+ *           and 2F 6111 03 <0..250>                      "Soll Umdrehungszahl der Pumpe" (the LIN pump), read 22 6311 / 6511
+ *           (both where both answer: which of the two drives the pump on a given car is not known)
+ *   fan     2F 6109 03 <% x 2.56, 0..99.6 %>             "Sollwertvorgabe fuer E-Luefter LIN", read 22 6309 / 6509
+ *           or 2F 6118 03 <% x 100>                      "Sollwert des E-Luefters", read 22 6318 / 6518
+ *           or 2F 60DA 03 <% x 655.36>                   "Tastverhaeltnis intelligenter E-Luefter", read 22 62DA / 64DA
+ *           A G20 330i (B48TU) answered none of the fan's reads (2026-12-22), so for the fan alone the three are
+ *           tried in turn on MAX where no read answered: one this DME lacks is refused and nothing happens.
  *
  * Which of them a car has is found by READING each one's own read identifier first: a command goes only to an
- * actuator whose read answered. NOT YET SENT ON A CAR: the argument tables are BMW's, the framing is the one the
+ * actuator whose read answered. On a G20 330i (2026-12-22) the flaps opened with 610C and the pump took 6106; otherwise: the argument tables are BMW's, the framing is the one the
  * exhaust flap was confirmed with; the 6013 / 6014 table gives no direction (100 is taken as open, as 610C says
  * it), so the tab shows the flap angle the DME reports next to it.
  *
@@ -38,22 +42,24 @@ const did = (n) => [(n >> 8) & 0xFF, n & 0xFF];
 // each group: its options in the order tried; an option = the commands sent together
 const GROUPS = [
     { key: 'flaps', name: 'Flaps', options: [
-        [{ id: 0x610C, read: 0x630C, data: u16(100) }],
-        [{ id: 0x6013, read: 0x6213, data: u16(100) }, { id: 0x6014, read: 0x6214, data: u16(100) }],
+        [{ id: 0x610C, read: [0x630C], data: u16(100) }],
+        [{ id: 0x6013, read: [0x6213], data: u16(100) }, { id: 0x6014, read: [0x6214], data: u16(100) }],
     ] },
     { key: 'pump', name: 'Intercooler pump', options: [
-        [{ id: 0x6106, read: 0x6306, data: u16(Math.round(93 * 81.92)) }],
-        [{ id: 0x6111, read: 0x6311, data: u16(250) }],
+        [{ id: 0x6106, read: [0x6306, 0x6506], data: u16(Math.round(93 * 81.92)) }, { id: 0x6111, read: [0x6311, 0x6511], data: u16(250) }],
     ] },
-    { key: 'fan', name: 'Fan', options: [
-        [{ id: 0x6109, read: 0x6309, data: u16(255) }],
-        [{ id: 0x60DA, read: 0x62DA, data: u16(65535) }],
+    { key: 'fan', name: 'Fan', tryAll: true, options: [
+        [{ id: 0x6109, read: [0x6309, 0x6509], data: u16(255) }],
+        [{ id: 0x6118, read: [0x6318, 0x6518], data: u16(10000) }],
+        [{ id: 0x60DA, read: [0x62DA, 0x64DA], data: u16(65535) }],
     ] },
 ];
 // what the DME says of them (read only), for the page
 const BACK = [
     { key: 'flapDeg', id: 0x58D3, factor: 0.5 },
     { key: 'pumpPct', id: 0x6506, factor: 0.01, signed: true },
+    { key: 'pumpAmp', id: 0x40E7, at: 2, bytes: 1, factor: 0.2 },             // the pump's own figures: its current ...
+    { key: 'pumpSpeed', id: 0x40E7, at: 5, bytes: 1, factor: 0.4 },           // ... and its speed, of 250
     { key: 'fanPct', id: 0x5594, factor: 0.01, signed: true },
     { key: 'chargeC', id: 0x59D4, factor: 0.0234375, offset: -273.15 },
 ];
@@ -65,7 +71,7 @@ class Intercool {
         this.settings = ctx.settings; this.log = ctx.log;
         this.rpm = opts.rpm || (() => null); this.quiet = opts.quiet || (() => false); this.now = opts.now || Date.now;
         this.link = null; this.plan = null; this.active = false; this.busy = false; this.blocked = false;
-        this.state = {}; this.taken = []; this.back = {}; this.note = ''; this.noteType = '';
+        this.state = {}; this.tried = {}; this.taken = []; this.back = {}; this.note = ''; this.noteType = '';
         this.lastSent = 0; this.lastRead = 0; this.ranAt = 0; this.turn = 0;
     }
 
@@ -87,7 +93,9 @@ class Intercool {
             plan[g.key] = [];
             for (const opt of g.options) {
                 const have = [];
-                for (const c of opt) { const r = await this.link.readDid(did(c.read), PROBE_MS); if (r && r.ok) have.push(c); }
+                for (const c of opt) {
+                    for (const rd of c.read) { const r = await this.link.readDid(did(rd), PROBE_MS); if (r && r.ok) { have.push(c); break; } }
+                }
                 if (have.length) { plan[g.key] = have; break; }
             }
         }
@@ -104,7 +112,7 @@ class Intercool {
         if (!(rpm > MIN_RPM)) return this._say('Needs the engine running', 'warn');
         if (!this.plan) await this.probe();
         if (!this.plan) return this._say('No diagnostic link', 'warn');
-        if (!GROUPS.some((g) => this.plan[g.key].length)) return this._say('This engine unit reports none of them', 'warn');
+        if (!GROUPS.some((g) => this.plan[g.key].length || (g.tryAll && !this.tried[g.key]))) return this._say('This engine unit reports none of them', 'warn');
         this.active = true; this.ranAt = this.now();
         await this._send();
     }
@@ -114,7 +122,24 @@ class Intercool {
         let any = false;
         try {
             for (const g of GROUPS) {
-                const cmds = this.plan[g.key];
+                let cmds = this.plan[g.key];
+                if (!cmds.length && g.tryAll && !this.tried[g.key]) {
+                    // no read answered: each option's command once, the first the DME takes is this car's
+                    this.tried[g.key] = true;
+                    for (const opt of g.options) {
+                        let took = false;
+                        for (const c of opt) {
+                            let r = null;
+                            try { r = await this.link.sendToDme(0x2F, did(c.id).concat([0x03], c.data)); } catch (e) { r = null; }
+                            if (r && r.ok) { took = true; this.plan[g.key].push(c); if (this.taken.indexOf(c.id) < 0) this.taken.push(c.id); }
+                        }
+                        if (took) break;
+                    }
+                    this.log.info('intercooler: ' + g.key + ' tried, ' + (this.plan[g.key].map((c) => c.id.toString(16).toUpperCase()).join('+') || 'all refused'));
+                    this.state[g.key] = this.plan[g.key].length ? 'accepted' : 'not on this car';
+                    any = any || this.plan[g.key].length > 0;
+                    continue;
+                }
                 if (!cmds.length) { this.state[g.key] = 'not on this car'; continue; }
                 let ok = false, why = '';
                 for (const c of cmds) {
@@ -165,8 +190,9 @@ class Intercool {
         const b = BACK[this.turn++ % BACK.length];
         return this.link.readDid(did(b.id), PROBE_MS).then((r) => {
             let v = null;
-            if (r && r.ok && r.data.length >= 2) {
-                let raw = (r.data[0] << 8) | r.data[1];
+            const at = b.at || 0, n = b.bytes || 2;
+            if (r && r.ok && r.data.length >= at + n) {
+                let raw = n === 1 ? r.data[at] : (r.data[at] << 8) | r.data[at + 1];
                 if (b.signed && raw >= 0x8000) raw -= 0x10000;
                 v = raw * b.factor + (b.offset || 0);
             }
@@ -179,7 +205,8 @@ class Intercool {
         return {
             active: this.active, busy: this.busy, note: this.note, noteType: this.noteType, blocked: this.blocked,
             running: rpm > MIN_RPM, rpm, minRpm: MIN_RPM, probed: !!this.plan,
-            parts: GROUPS.map((g) => ({ name: g.name, has: this.plan ? this.plan[g.key].length > 0 : null, state: this.state[g.key] || '' })),
+            parts: GROUPS.map((g) => ({ name: g.name, has: this.plan ? this.plan[g.key].length > 0 : null, state: this.state[g.key] || '',
+                willTry: !!(this.plan && !this.plan[g.key].length && g.tryAll && !this.tried[g.key]) })),
             back: Object.assign({}, this.back),
         };
     }

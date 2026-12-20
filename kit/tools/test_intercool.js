@@ -32,24 +32,44 @@ const checks = [
         assert.deepStrictEqual(r.sent, ['2F610C00', '2F610600', '2F610900']);
         assert(!r.ic.view().active);
     }],
-    ['a car with the two LIN flaps, the LIN pump and the other fan gets those instead', async () => {
-        const r = rig(['6213', '6214', '6311', '62DA']);
+    ['a car with the two LIN flaps, the LIN pump and another fan gets those instead; both pump controls where both answer', async () => {
+        const r = rig(['6213', '6214', '6511', '64DA']);
         await r.ic.start(r.link); await r.ic.on();
         assert.deepStrictEqual(r.sent, ['2F6013030064', '2F6014030064', '2F61110300FA', '2F60DA03FFFF']);
+        const b = rig(['630C', '6306', '6311', '6518']);
+        await b.ic.start(b.link); await b.ic.on();
+        assert.deepStrictEqual(b.sent, ['2F610C030064', '2F6106031DC3', '2F61110300FA', '2F6118032710']);
+    }],
+    ['a fan whose reads do not answer (a G20 330i): the three controls are tried once, the one the DME takes is kept and handed back', async () => {
+        const r = rig(['630C', '6306'], ['6109', '60DA']);
+        await r.ic.start(r.link);
+        assert(r.ic.view().parts[2].willTry);
+        await r.ic.on();
+        assert.deepStrictEqual(r.sent, ['2F610C030064', '2F6106031DC3', '2F61090300FF', '2F6118032710']);
+        assert.strictEqual(r.ic.view().parts[2].state, 'accepted');
+        r.sent.length = 0; r.clock += HOLD_MS; await r.ic.tick();
+        assert.deepStrictEqual(r.sent, ['2F610C030064', '2F6106031DC3', '2F6118032710'], 'held with the one that worked');
+        r.sent.length = 0; await r.ic.off();
+        assert.deepStrictEqual(r.sent, ['2F610C00', '2F610600', '2F611800']);
+        const n = rig(['630C', '6306'], ['6109', '6118', '60DA']);
+        await n.ic.start(n.link); await n.ic.on(); n.sent.length = 0; n.clock += HOLD_MS; await n.ic.tick();
+        assert.deepStrictEqual(n.sent, ['2F610C030064', '2F6106031DC3'], 'all three refused: not tried again');
+        assert.strictEqual(n.ic.view().parts[2].state, 'not on this car');
     }],
     ['only what the DME has is sent to; with none of them, nothing', async () => {
-        const r = rig(['6306']);
+        const r = rig(['6306', '6309']);
         await r.ic.start(r.link); await r.ic.on();
-        assert.deepStrictEqual(r.sent, ['2F6106031DC3']);
-        assert.deepStrictEqual(r.ic.view().parts.map((p) => p.state), ['not on this car', 'accepted', 'not on this car']);
-        const n = rig([]);
+        assert.deepStrictEqual(r.sent, ['2F6106031DC3', '2F61090300FF']);
+        assert.deepStrictEqual(r.ic.view().parts.map((p) => p.state), ['not on this car', 'accepted', 'accepted']);
+        const n = rig([], ['6109', '6118', '60DA']);
         await n.ic.start(n.link); await n.ic.on();
-        assert.deepStrictEqual(n.sent, []); assert(!n.ic.view().active);
+        assert.deepStrictEqual(n.sent, ['2F61090300FF', '2F6118032710', '2F60DA03FFFF'], 'only the fan is tried unasked, never a flap or a pump');
+        assert(!n.ic.view().active);
     }],
     ['never anything but more cooling: every command is one of the known ones at its top value, or a hand-back', async () => {
         const r = rig(['630C', '6213', '6214', '6306', '6311', '6309', '62DA']);
         await r.ic.start(r.link); await r.ic.on(); r.clock += HOLD_MS; await r.ic.tick(); await r.ic.off();
-        const ok = ['2F610C030064', '2F6106031DC3', '2F61090300FF', '2F610C00', '2F610600', '2F610900'];
+        const ok = ['2F610C030064', '2F6106031DC3', '2F61110300FA', '2F61090300FF', '2F610C00', '2F610600', '2F611100', '2F610900'];
         r.sent.forEach((s) => assert(ok.indexOf(s) >= 0, s));
     }],
     ['engine not running: nothing goes out; running, it is held every 15 s; the engine stops: handed back by itself', async () => {
