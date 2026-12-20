@@ -33,11 +33,38 @@ The Turbo page says which applies: EXHAUST GAS (DME-CORRECTED) while it learns, 
 the DME has answered, (DME SILENT) if it never does (then it asks only every 30 s). The downpipe
 bar shows the DME's catalyst figure beside it when there is one.
 
-What the DME cannot tell it: how much air reaches the turbo and downpipe. That depends on the
-active grille shutters and the speed, and nothing on the bus says how open they are. It matters
-most to the downpipe at a cruise: between shutters shut and wide open, 110 km/h gives anything
-from about 560 C to 260 C on the downpipe. At full throttle gas and radiation dominate and it
-matters far less.
+### What else the DME is asked (1.13.1): recorded, not yet used
+
+How much air reaches the turbo and downpipe depends on the active grille flaps and the speed, and
+the model does not know the flaps: it has one air term, fitted to one reading (below), that works
+out to a film of about 105 W/m2K at 80 km/h and 140 at 110. That is several times what air moving
+at a few m/s past a shielded housing gives (15-30 W/m2K), so it is the least trustworthy constant
+here, and it decides a lot: with it a 110 km/h cruise holds the housing near 380 C, without it
+near 520-560 C. It will be refitted from the car's own data, not guessed again.
+
+For that, `dme_exhaust.js` also asks the DME, two values a second in turn (identifiers from the
+DME8FF_R description; which of them a car answers shows in the log as `DME <name> (<id>): answers`
+or `no answer`):
+
+| Value | Asked as |
+|---|---|
+| Grille air flap now / asked for, degrees | 58D3 / 58D2 |
+| Flap control's opening state, upper and lower flap status | 59F9, 4AD2, 4AD3 |
+| Time the electric turbo coolant pump is to run on after the stop, s | 59DB |
+| Turbo coolant pump drive %, speed asked for, fault (0 OK, 3 not) | 6504, 5910, 555B |
+| Electric fan asked for, % | 5594 |
+| Air through the air mass meter and fuel, kg/h; measured lambda | 5812, 4521, 5889 |
+| Time the engine had stood, s | 5823 |
+
+They are in the 5 s log line after `| dme`. Where the car gives them, the Turbo page shows the flap
+angle and the fan under *Being rejected* and the pump beside the trend's legend (*Pump will run on
+~3 min*, *Pump running on*, *Pump stopped*, a reported fault); the cool-down screen has the same pump
+line, and once the engine is off with the pump running it says *Pump on* in place of the idle
+seconds. Switched off after a gentle drive, the Warm-up tab and the widget say *Turbo pump running
+on* while it runs. For three minutes after the engine stops it keeps asking about the pump and fan
+only, to see the after-run happen. None of it changes the maths yet, with one exception: the pump,
+below; and a pump that is reported running with the engine off is counted in the soak whatever the
+setting says.
 
 ## What it tracks
 
@@ -158,9 +185,14 @@ if you stopped now, looking ahead with the model.
 
 - The limit is the setting **Cool down until bearing soak is under** (default 180 C). It is a
   judgement, not a published figure: I found no hard coking temperature, only that [H] reached 220 C.
-- It takes no credit for BMW's electric turbo coolant pump, which [H] suggests cuts the soak to
-  about 10 C. That is the safe side: it still holds if the pump has failed, which they do. So
-  the figure is a worst case, and with a healthy pump a hot stop is kinder than it looks here.
+- By default it takes no credit for BMW's electric turbo coolant pump, which [H] suggests cuts the
+  soak to about 10 C. That is the safe side: it still holds if the pump has failed, which they do.
+  The setting **Electric turbo coolant pump after a stop** set to *Count on it* lets the pump cool
+  the bearing in the look-ahead (`bPump`, 30 W/K: [H]'s 10 C) for as long as the DME says it will
+  run it (59DB, when the car answers that), else for 4 minutes (`pumpRun`, an assumption); a pump
+  the DME reports faulty is not counted. After five minutes flat out the bearing then peaks 10 C
+  up with the pump running throughout, about 20 C if it stops after 4 minutes (it rises again
+  once the pump stops), against 64 C with no pump. The turbine wheel rule is not changed by it.
 - The time shown is how long until that peak is under the limit, at idle and at what you are doing now.
 
 After six hard minutes that is about 90 s idling, and 135 s at a 110 km/h cruise.
@@ -196,5 +228,6 @@ spot's constants (`skin*`) rest on one measured point and the glow, so they are 
 
 - **Turbo cool-down advice** (`cooldown`): on or off.
 - **Cool down until bearing soak is under** (`soakLimit`): see above.
+- **Electric turbo coolant pump after a stop** (`turboPump`): *Don't count on it (worst case)* or *Count on it*.
 - **Engine size** (`engineL`): 2.0 L for the B48. Scales the flows and the metal.
 - **Ambient (if no outside-temp sensor)** (`ambientC`).

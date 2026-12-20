@@ -25,6 +25,8 @@
  *   tt.qExh                    // kW the exhaust gas is carrying away from the engine
  *   tt.qIn, tt.qOut            // kW going into the metal / being rejected from it
  *   tt.qRad, tt.qAir, tt.qCool // qOut split: radiation, moving air, coolant + oil
+ *   tt.pumpFor = 240;          // s the electric coolant pump is counted on to run after a stop (0, the
+ *                              // default: not at all, the worst case); d.pumpOn: it is running now, engine off
  *   tt.soak                    // deg C: where the bearing housing would peak if you switched off now
  *   tt.secondsToSafe(limit)    // s until switching off is safe if you carry on like this, null = never
  *
@@ -127,6 +129,9 @@ const K = {
     bFromH: 2.4,            // W/K from the turbine housing, by conduction
     bWater: 45,             // W/K to coolant and oil while they flow
     bStill: 9,              // W/K once they stop (thermosiphon and the block)
+    bPump: 30,              // W/K with the electric coolant pump running on after the stop: [H]'s ~10 C rise
+    pumpRun: 240,           // s the pump is taken to run on where the DME does not say: an assumption, the
+                            // peak without it comes 2-4 minutes after the stop
     waterShare: 0.7,        // the sink is mostly coolant, some oil
     /* downpipe and first catalyst brick */
     dCap: 3000,             // J/K
@@ -185,6 +190,7 @@ class TurboThermal {
         this.k = Object.assign({}, K, opts.k);
         this.litres = opts.litres || 2.0;
         this.ambientFallback = isNum(opts.ambientFallback) ? opts.ambientFallback : 20;
+        this.pumpFor = 0;
         this.reset();
     }
 
@@ -255,7 +261,7 @@ class TurboThermal {
         // the wheel and shaft: into the bearing down the shaft, and a little into the housing
         const Tw = isNum(s.Tw) ? s.Tw : s.Th, wB = k.wToB * z * (Tw - s.Tb), wH = k.wToH * z * (Tw - s.Th);
         // bearing housing
-        const water = (op.running ? k.bWater : k.bStill) * z * (s.Tb - env.sink);
+        const water = (op.running ? k.bWater : op.pump ? k.bPump : k.bStill) * z * (s.Tb - env.sink);
         // downpipe: the gas has already given up the turbine's share of heat, but cannot leave
         // the housing cooler than the metal it has just been through
         const T5 = op.running ? Math.max(Math.min(op.T4, s.Th), op.T4 - (op.flow > 0 ? Math.max(0, gas) / (op.flow * k.cpExh) : 0)) : 0;
@@ -387,16 +393,17 @@ class TurboThermal {
     /** The turbine wheel is still too hot from load to switch off (see wheelOff). */
     get wheelHot() { return isNum(this.Tw) && this.Tw > this.k.wheelOff; }
 
-    /** Where the bearing housing peaks if the engine stops now (worst case: no electric pump credit). */
+    /** Where the bearing housing peaks if the engine stops now: the electric pump runs on for pumpFor s (0: worst case). */
     soakPeak(s) {
         const k = this.k, env = s.env || { amb: this.ambientFallback, bay: this.ambientFallback + 30, sink: 90, speed: 0 };
-        const off = { running: false, flow: 0, fuelKw: 0, Tg: null, T4: null };
+        const off = { running: false, flow: 0, fuelKw: 0, Tg: null, T4: null, pump: false };
         const parked = { amb: env.amb, bay: env.parkedBay != null ? env.parkedBay : env.bay, sink: env.sink, speed: 0 };
         const x = { Th: s.Th, Tb: s.Tb, Td: s.Td, Tw: s.Tw };
         let peak = x.Tb;
         for (let t = 0; t < k.soakMax; t += k.soakStep) {
+            off.pump = t < this.pumpFor;
             this._advance(x, off, parked, k.soakStep);
-            if (x.Tb > peak) peak = x.Tb; else if (t > 60) break;
+            if (x.Tb > peak) peak = x.Tb; else if (t > 60 && t >= this.pumpFor + 60) break;   // (it can rise again once the pump stops)
         }
         return peak;
     }
@@ -432,6 +439,7 @@ class TurboThermal {
             if (this.boostHi - this.boostLo >= this.k.boostMoved) this.boostOk = true;
         }
         const op = this.operating(d, env);
+        if (!op.running && d.pumpOn) op.pump = true;    // stopped, and the car says its pump is running on
         const s = { Th: this.Th, Tb: this.Tb, Td: this.Td, Tw: this.Tw };
         const before = this.Th;
         this._skin(op, env, dt);

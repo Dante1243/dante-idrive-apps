@@ -229,6 +229,7 @@ mgu.run({
         process.on('exit', () => { if (lab.trial) lab.abort('app closed'); if (badge) badge.close(); });
 
         /* ---------- tracking ---------- */
+        let dmeX = {};               // the DME's other readings (dme_exhaust.js EXTRA), null where not known
         const hist = [];             // [t, oil, coolant, rpm, speed, gearbox] every 5 s, 20 min; t = steady clock (mono)
         const thist = [];            // [t, housing, downpipe], the same
         const power = [];            // [wall t, rpm, kW] every second, 3 min: the Ready? tab's cool-down chart
@@ -238,8 +239,13 @@ mgu.run({
             // sample times (the demo replays late steps with theirs) are wall-clock: a step back counts as no time
             const dt = lastT ? G.clamp(t - lastT, 0, 250) / 1000 : 0, m = mono(); lastT = t;
             let fresh = { cat: null, after: null };
-            if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); }
-            turbo.update(Object.assign({}, d, { catDme: fresh.cat, afterCatDme: fresh.after }), dt);
+            if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); dmeX = dme.extra(m); }
+            // the electric turbo coolant pump: counted on only by the setting, for as long as the DME says it will
+            // run it (while that is known and the pump is not reported faulty), else a set time
+            // (stopped with the pump reported running, it is counted whatever the setting: it is not a hope then)
+            const stopped = !(G.isNum(d.rpm) && d.rpm > 300), pumping = G.isNum(dmeX.pump) && dmeX.pump > 5;
+            turbo.pumpFor = dmeX.pumpFault === 3 || !(settings.get('turboPump') === 'count' || (stopped && pumping)) ? 0 : G.isNum(dmeX.afterRun) && dmeX.afterRun > 0 ? Math.min(dmeX.afterRun, 600) : stopped || !G.isNum(dmeX.afterRun) ? turbo.k.pumpRun : 0;
+            turbo.update(Object.assign({}, d, { catDme: fresh.cat, afterCatDme: fresh.after, pumpOn: G.isNum(dmeX.pump) && dmeX.pump > 5 }), dt);
             slowNow = !(G.isNum(d.speed) && d.speed >= 20);
             if (turbo.learning && m - learnedSaved > 60000) { learnedSaved = m; saveLearned(); }
             if (G.isNum(d.rpm) && m - lastPow > 1000) {
@@ -260,7 +266,10 @@ mgu.run({
                     + ' cat ' + Math.round(turbo.Tc) + ' dme ' + (G.isNum(turbo.catDme) ? Math.round(turbo.catDme) : '-') + ' (' + dme.state + ', learned ' + turbo.learn.map((x) => Math.round(x)).join('/') + ')'
                     + ' bearing ' + Math.round(turbo.Tb) + ' C, exhaust ' + turbo.qExh.toFixed(1) + ' in ' + turbo.qIn.toFixed(1) + ' out ' + turbo.qOut.toFixed(1)
                     + ' kW, soak ' + Math.round(turbo.soak) + ', rpm ' + Math.round(d.rpm || 0) + ' Nm ' + Math.round(d.torque || 0) + ' kmh ' + Math.round(d.speed || 0)
-                    + ' boost ' + (G.isNum(d.boost) ? d.boost.toFixed(2) : '-') + (turbo.boostOk ? '' : '?') + ' amb ' + (G.isNum(d.ambient) ? Math.round(d.ambient) : '-'));
+                    + ' boost ' + (G.isNum(d.boost) ? d.boost.toFixed(2) : '-') + (turbo.boostOk ? '' : '?') + ' amb ' + (G.isNum(d.ambient) ? Math.round(d.ambient) : '-')
+                    + ' oil ' + (G.isNum(d.oil) ? Math.round(d.oil) : '-') + ' coolant ' + (G.isNum(d.coolant) ? Math.round(d.coolant) : '-') + ' flow ' + turbo.flow.toFixed(1) + ' g/s'
+                    // what the DME says, to fit the model to this car: flaps, pump, air (kg/h / 3.6 = g/s), ...
+                    + ' | dme ' + Object.keys(dmeX).map((k) => k + ' ' + (G.isNum(dmeX[k]) ? Math.round(dmeX[k] * 100) / 100 : '-')).join(' ') + ' pumpFor ' + turbo.pumpFor);
             }
             // Slot Lab: a trial only ever runs at a standstill, and runs out unless it is kept alive
             if (lab.trial) {
@@ -307,6 +316,16 @@ mgu.run({
             safeIdle = turbo.secondsToSafe(limit, { rpm: 750, torque: 20, speed: 0, coolant: d.coolant, oil: d.oil, ambient: d.ambient });
         }
         /** The cool-down as the Ready? tab shows it: seconds of idling until switching off is safe, null when it is. */
+        /** The electric turbo coolant pump as the DME reports it: is it running (null: the car does not say). */
+        const pumpOn = () => (G.isNum(dmeX.pump) ? dmeX.pump > 5 : null);
+        /** A line about it and its colour, or null where the car says nothing: running on after a stop, or how long it will. */
+        function pumpNote(t) {
+            const on = pumpOn(), run = G.isNum(dmeX.afterRun) ? Math.round(dmeX.afterRun) : null;
+            if (dmeX.pumpFault === 3) return ['Turbo pump: fault reported', t.crit];
+            if (!turbo.running) return on === null ? null : on ? ['Turbo pump running on' + (run ? ' (' + shortTime(run) + ')' : ''), GO] : ['Turbo pump stopped', t.dim];
+            if (run !== null) return run > 0 ? ['Turbo pump will run on ' + shortTime(run), GO] : ['Turbo pump: no run-on planned', t.dim];
+            return on === null ? null : [on ? 'Turbo pump running' : 'Turbo pump off', t.dim];
+        }
         let coolTop = 0;
         function coolFor(d) {
             if (!soaked()) { coolTop = 0; return null; }
@@ -495,6 +514,8 @@ mgu.run({
             else if (d.oil >= warm && gbCold) { st = 'Gearbox warming up'; col = t.warn; }
             else if (d.oil >= warm - 20) { st = 'Warming up'; col = t.warn; }
             else { st = 'Cold'; col = t.cold; }
+            // stopped, and the car says its electric pump is still cooling the turbo
+            if (!cooling && !hot && !gbHot && G.isNum(d.oil) && !turbo.running && pumpOn()) { st = 'Turbo pump running on'; col = t.cold; }
             cv.roundRect(952, 70, 600, 60, 10, withAlpha(col, 0.22));
             if (st === 'Ready') cv.roundRect(952, 70, 600, 60, 10, withAlpha(col, 0.15 + 0.1 * Math.sin(now / 400)));
             cv.text(st, 1252, 114, st.length > 14 ? 30 : 38, col, { align: 'center', font: 'bold', spacing: 0.3 });
@@ -508,13 +529,18 @@ mgu.run({
                 const line = eo.state === 'ready' ? 'Oil warm' : eo.state === 'warming' ? 'Oil ready in ~' + Math.max(1, Math.round(eo.min)) + ' min'
                     : eo.state === 'off' ? 'Engine off - oil not warming' : eo.state === 'stalled' ? 'Oil not warming' : '';
                 cv.text(line, 952, 170, 24, eo.state === 'ready' ? GO : t.dim, { font: 'bold' });
-                cv.text('If you switch off now', 952, 210, 22, t.dim, { font: 'bold', spacing: 0.3 });
+                const pn = pumpNote(t);
+                if (pn) cv.text(pn[0], 1552, 170, 22, pn[1], { align: 'right', font: 'bold' });
+                cv.text(turbo.running ? 'If you switch off now' : 'Switched off', 952, 210, 22, t.dim, { font: 'bold', spacing: 0.3 });
                 const why = turbo.soak > settings.get('soakLimit') ? 'bearing soaks to ' + Math.round(T(turbo.soak)) + tU() : 'turbine wheel ' + Math.round(T(turbo.Tw)) + tU() + ' from the pull';
                 cv.text(why, 1552, 210, 22, t.warn, { align: 'right', font: 'bold' });
                 const left = G.isNum(safeIdle) ? safeIdle : null;
-                const lw = cv.text(left === null ? '--' : String(Math.ceil(left)), 952, 289, 80, t.text, { font: 'num' });
-                if (left !== null) cv.text('s', 962 + lw, 289, 30, t.dim);
-                cv.text(!turbo.running ? 'engine off: idling would cool it' : !G.isNum(safeNow) ? 'at idle: this pace keeps it hot' : shortTime(safeNow) === shortTime(left === null ? 0 : left) ? 'keep it gentle' : 'at idle, ' + shortTime(safeNow) + ' like this', 1552, 262, 24, t.text, { align: 'right', font: 'bold' });
+                if (!turbo.running && pumpOn()) cv.text('Pump on', 952, 284, 52, GO, { font: 'bold' });     // (idle seconds mean nothing now)
+                else {
+                    const lw = cv.text(left === null ? '--' : String(Math.ceil(left)), 952, 289, 80, t.text, { font: 'num' });
+                    if (left !== null) cv.text('s', 962 + lw, 289, 30, t.dim);
+                }
+                cv.text(!turbo.running ? (pumpOn() ? 'engine off: the pump is cooling it' : 'engine off: idling would cool it') : !G.isNum(safeNow) ? 'at idle: this pace keeps it hot' : shortTime(safeNow) === shortTime(left === null ? 0 : left) ? 'keep it gentle' : 'at idle, ' + shortTime(safeNow) + ' like this', 1552, 262, 24, t.text, { align: 'right', font: 'bold' });
                 // progress: of the soak towards the limit, or of the wheel towards idle heat
                 wheelStart = wheelStart === null ? turbo.Tw : Math.max(wheelStart, turbo.Tw);
                 const off = turbo.k.wheelOff, fs = soakStart - settings.get('soakLimit') > 0 ? G.clamp((soakStart - turbo.soak) / (soakStart - settings.get('soakLimit')), 0, 1) : 1;
@@ -603,6 +629,7 @@ mgu.run({
             const have = G.isNum(turbo.Th), net = turbo.qIn - turbo.qOut;
             let st, col;
             if (!have) { st = 'Waiting for the car'; col = t.dim; }
+            else if (!turbo.running && pumpOn()) { st = 'Engine off - pump cooling'; col = GO; }
             else if (!turbo.running) { st = 'Engine off - soaking'; col = t.warn; }
             else if (turbo.fuelCut) { st = 'Overrun - cool air through'; col = GO; }
             else if (net > 0.4) { st = 'Taking on heat'; col = t.warn; }
@@ -621,10 +648,22 @@ mgu.run({
             row(228, 'Going into turbo + downpipe', kw(turbo.qIn), t.warn);
             row(264, 'Being rejected', kw(turbo.qOut), GO);
             cv.text('radiation ' + turbo.qRad.toFixed(1) + '  air ' + turbo.qAir.toFixed(1) + '  coolant ' + turbo.qCool.toFixed(1) + ' kW', 1552, 290, 20, t.dim, { align: 'right' });
+            // what the car itself says about the cooling, where its DME answers: grille flaps and fan here, the pump below
+            const air2 = [];
+            if (G.isNum(dmeX.flap)) air2.push('Flaps ' + Math.round(dmeX.flap) + '\u00B0');
+            if (G.isNum(dmeX.fan)) air2.push(dmeX.fan > 1 ? 'fan ' + Math.round(dmeX.fan) + '%' : 'fan off');
+            if (air2.length) cv.text(air2.join('  '), 952, 290, 20, t.dim);
+            const pn = pumpNote(t);
+            if (pn) cv.text(pn[0].replace('Turbo pump', 'Pump') + (turbo.running && pumpOn() !== null && G.isNum(dmeX.afterRun) ? (pumpOn() ? ', on now' : '') : ''), 952, 387, 20, pn[1], { font: 'bold' });
 
             // cool-down
             const limitC = settings.get('soakLimit');
-            if (soaked()) {
+            if (have && !turbo.running) {
+                // switched off: nothing left to advise, only what it is heading for and whether the pump is on it
+                const over = turbo.soak > limitC;
+                row(328, 'Bearing will peak at', Math.round(T(turbo.soak)) + tU(), over ? t.warn : GO);
+                cv.text(pumpOn() ? 'the pump is cooling it' : pumpOn() === false ? 'pump not running' : over ? 'over ' + Math.round(T(limitC)) + tU() : 'under ' + Math.round(T(limitC)) + tU(), 1552, 354, 22, over ? t.warn : GO, { align: 'right', font: 'bold' });
+            } else if (soaked()) {
                 safeTimes(d);
                 row(328, 'Bearing if off now', Math.round(T(turbo.soak)) + tU(), t.warn);
                 const here = G.isNum(safeNow) && shortTime(safeNow) !== (G.isNum(safeIdle) ? shortTime(safeIdle) : '') ? ', ' + shortTime(safeNow) + ' like this' : '';
@@ -639,8 +678,8 @@ mgu.run({
             const now0 = thist.length ? thist[thist.length - 1][0] : mono();
             const span = G.clamp(thist.length ? now0 - thist[0][0] : 0, 300000, 1200000);
             const X = (ts) => gx + gw - ((now0 - ts) / span) * gw, Y = (c) => gy + gh - G.clamp(c / 1000, 0, 1) * gh;
-            cv.fillRect(gx, gy - 20, 22, 4, t.oil || t.accent); cv.text('Housing', gx + 30, gy - 11, 20, t.dim, { font: 'bold' });
-            cv.fillRect(gx + 150, gy - 20, 22, 4, t.cold); cv.text('Downpipe', gx + 180, gy - 11, 20, t.dim, { font: 'bold' });
+            cv.fillRect(gx + 300, gy - 20, 22, 4, t.oil || t.accent); cv.text('Housing', gx + 330, gy - 11, 20, t.dim, { font: 'bold' });
+            cv.fillRect(gx + 450, gy - 20, 22, 4, t.cold); cv.text('Downpipe', gx + 480, gy - 11, 20, t.dim, { font: 'bold' });
             [[1, t.oil || t.accent], [2, t.cold]].forEach(([i, c]) => {
                 const pts = thist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx);
                 if (pts.length > 1) cv.polyline(pts, 3, c);
@@ -755,6 +794,7 @@ mgu.run({
             if (!G.isNum(d.oil)) return ['No oil temp', t.dim];
             if (d.oil > 125) return ['Oil hot', t.crit];
             if (soaked()) return ['Turbo cool-down', t.warn];
+            if (!turbo.running && pumpOn()) return ['Turbo pump running on', t.cold];
             if (d.oil >= warm) return ['Ready', GO];
             return d.oil >= warm - 20 ? ['Warming up', t.warn] : ['Cold', t.cold];
         }

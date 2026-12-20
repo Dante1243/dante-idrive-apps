@@ -8,7 +8,7 @@
       "description": "根据机油和冷却液温度估算剩余暖机时间，提示何时可提高负荷，并提供安全转速上限、涡轮冷却倒计时和冷启动计数。支持汇总并比较每次行程，以及对比调整前后的数据。"
     }
   },
-  "version": "1.13.0",
+  "version": "1.13.1",
   "vendor": "dante",
   "loggingId": "OA9A",
   "iconGlyph": "temp",
@@ -227,6 +227,8 @@
       "default": true
     },
     {"key": "soakLimit", "label": "Cool down until bearing soak is under", "type": "number", "unit": "°C", "unitBy": "tempUnit", "units": {"f": {"unit": "°F", "mul": 1.8, "add": 32}}, "default": 180, "steps": [160,170,180,190,200,210,220]},
+    {"key": "turboPump", "label": "Electric turbo coolant pump after a stop", "type": "choice", "default": "worst",
+     "options": [["worst", "Don't count on it (worst case)"], ["count", "Count on it"]]},
     {"key": "engineL", "label": "Engine size", "type": "number", "unit": "L", "default": 2, "steps": [1.5,2,3,4.4]},
     {"key": "ambientC", "label": "Ambient (if no outside-temp sensor)", "type": "number", "unit": "°C", "unitBy": "tempUnit", "units": {"f": {"unit": "°F", "mul": 1.8, "add": 32}}, "default": 20, "steps": [-20,-10,0,10,20,30,40]},
     {

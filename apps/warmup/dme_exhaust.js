@@ -17,9 +17,22 @@
  *   dme.state                              // 'off' | 'reading' | 'no answer' | 'unavailable'
  *
  * A DME that answers neither is asked again only every 30 s, so it costs the car next to nothing.
+ *
+ * It also reads what else the DME knows that the heat model would want, two values a second in turn
+ * (EXTRA below): the grille air flaps, the electric turbo coolant pump and how long the DME means to
+ * run it on after the engine stops, the fan, the measured air and fuel flow, lambda, and how long the
+ * engine had stood. These are for the log and the Turbo page: only the pump's after-run time is
+ * used in the maths so far, and only when the setting says to count on the pump. The identifiers
+ * are from the DME8FF_R description; which of them a given car answers is what the log is for.
+ *
+ *   dme.extra(Date.now())                  // { flap: 35, afterRun: 120, ... }, null when not known
+ *
+ * For AFTER_OFF_MS after the engine stops it keeps asking about the pump and fan only, to see
+ * the after-run happen; then it is silent until the engine runs again.
  */
 const DME = 0x12;
 const POLL_MS = 1000, RETRY_MS = 30000, FRESH_MS = 3000, GIVE_UP = 5;
+const EXTRA_PER_ASK = 2, EXTRA_FRESH_MS = 30000, EXTRA_GIVE_UP = 3, EXTRA_RETRY_MS = 600000, AFTER_OFF_MS = 180000;
 
 const CAT = [
     { ecu: DME, obd: '3C', bytes: 2, factor: 0.1, offset: -40, min: -40, max: 1200, timeoutMs: 1500 },
@@ -29,6 +42,25 @@ const AFTER = [
     { ecu: DME, did: '5896', bytes: 2, signed: true, factor: 0.1, offset: -273.14, min: -40, max: 1200, timeoutMs: 1500 },
     { ecu: DME, did: '582F', bytes: 2, signed: true, factor: 0.1, offset: -273.14, min: -40, max: 1200, timeoutMs: 1500 },
 ];
+
+const one = (did, o) => [Object.assign({ ecu: DME, did, bytes: 2, timeoutMs: 1500 }, o)];
+const EXTRA = {
+    flap: one('58D3', { factor: 0.5, min: 0, max: 360 }),                     // grille air flap now, degrees
+    flapSet: one('58D2', { factor: 0.5, min: 0, max: 360 }),                  // ... and where the DME wants it
+    flapState: one('59F9', { bytes: 1 }),                                     // how open the flap control is (a state number)
+    flapUpper: one('4AD2', { bytes: 1 }),                                     // status of the upper flap
+    flapLower: one('4AD3', { bytes: 1 }),                                     // status of the lower flap
+    afterRun: one('59DB', { min: 0, max: 3600 }),                             // s the turbo coolant pump is to run on
+    pump: one('6504', { signed: true, factor: 0.01, min: -1, max: 101 }),     // turbo coolant pump drive, %
+    pumpRpm: one('5910', { bytes: 1 }),                                       // ... its speed asked for
+    pumpFault: one('555B', { bytes: 1, min: 0, max: 3 }),                     // 0 = pump OK, 3 = not OK
+    fan: one('5594', { signed: true, factor: 0.01, min: -1, max: 101 }),      // electric fan asked for, %
+    air: one('5812', { factor: 0.1, min: 0, max: 2000 }),                     // kg/h through the air mass meter
+    fuel: one('4521', { factor: 0.1, min: 0, max: 400 }),                     // kg/h of fuel
+    lambda: one('5889', { factor: 0.000244140625, min: 0.4, max: 8 }),        // measured lambda
+    stood: one('5823', {}),                                                   // s the engine had stood
+};
+const AFTER_OFF = ['pump', 'pumpRpm', 'afterRun', 'pumpFault', 'fan'];
 
 class DmeExhaust {
     /** opts.reader: anything with value(name, candidates) -> Promise<number|null> (tests); else the real link. */
@@ -40,6 +72,8 @@ class DmeExhaust {
         this.cat = null; this.after = null;            // { v, at }
         this.misses = 0; this.busy = false; this.lastAsk = -1e12; this.state = 'off';
         this.found = {};                               // which candidate answered, for the log
+        this.x = {};                                   // name -> { v, at, miss, next }: the EXTRA values
+        this.turn = 0; this.ranAt = null;
     }
 
     _reader() {
@@ -58,12 +92,39 @@ class DmeExhaust {
     }
 
     tick(running, now) {
-        if (!running) { if (this.state === 'reading') this.state = 'off'; return; }
+        if (running) this.ranAt = now;
+        else {
+            // just stopped: watch the pump run on, for a few minutes and no longer
+            const watching = this.state === 'reading' || this.state === 'after-run';
+            if (!watching || this.ranAt === null || now - this.ranAt > AFTER_OFF_MS) { if (watching) this.state = 'off'; return; }
+            this.state = 'after-run';
+            if (this.busy || now - this.lastAsk < POLL_MS) return;
+            this.lastAsk = now;
+            this.busy = true;
+            this.more(now, AFTER_OFF).catch(() => {}).then(() => { this.busy = false; });
+            return;
+        }
         const every = this.misses >= GIVE_UP ? RETRY_MS : POLL_MS;
         if (this.busy || now - this.lastAsk < every) return;
         this.lastAsk = now;
         this.busy = true;
         this.ask(now).catch(() => {}).then(() => { this.busy = false; });
+    }
+
+    /** The next EXTRA_PER_ASK of names whose turn it is; one that never answers is left for 10 minutes. */
+    async more(now, names) {
+        const rd = this._reader();
+        if (this._init) { await this._init; this._init = null; }
+        for (let n = 0, tried = 0; n < EXTRA_PER_ASK && tried < names.length; tried++) {
+            const name = names[this.turn++ % names.length];
+            const e = this.x[name] || (this.x[name] = { v: null, at: -1e12, miss: 0, next: -1e12 });
+            if (now < e.next) continue;
+            n++;
+            const v = await rd.value(name, EXTRA[name]);
+            if (v === null) { if (++e.miss >= EXTRA_GIVE_UP) { if (e.miss === EXTRA_GIVE_UP) this.log.info('DME ' + name + ' (' + EXTRA[name][0].did + '): no answer'); e.next = now + EXTRA_RETRY_MS; } continue; }
+            if (e.at < 0) this.log.info('DME ' + name + ' (' + EXTRA[name][0].did + '): answers, ' + v);
+            e.v = v; e.at = now; e.miss = 0;
+        }
     }
 
     async ask(now) {
@@ -81,7 +142,15 @@ class DmeExhaust {
         } else {
             if (this.state !== 'reading') this.log.info('DME exhaust temperatures: reading (catalyst ' + (cat === null ? '-' : cat.toFixed(0)) + ', after ' + (after === null ? '-' : after.toFixed(0)) + ' C)');
             this.misses = 0; this.state = 'reading';
+            await this.more(t, Object.keys(EXTRA));
         }
+    }
+
+    /** The EXTRA values by name: a number while it is at most 30 s old, else null. */
+    extra(now) {
+        const out = {};
+        for (const name of Object.keys(EXTRA)) { const e = this.x[name]; out[name] = e && now - e.at <= EXTRA_FRESH_MS ? e.v : null; }
+        return out;
     }
 
     fresh(now) {
@@ -90,4 +159,4 @@ class DmeExhaust {
     }
 }
 
-module.exports = { DmeExhaust, CAT, AFTER, POLL_MS, RETRY_MS, FRESH_MS };
+module.exports = { DmeExhaust, CAT, AFTER, EXTRA, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS };
