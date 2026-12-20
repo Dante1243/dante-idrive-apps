@@ -23,8 +23,9 @@
  *
  *   Cooling tab (this fork): what the car is doing to get rid of heat, as its DME says it (dme_exhaust.js COOL,
  *   asked only while the tab shows): the grille air flaps, the radiator in and out, the fan, the heat management
- *   valve or map thermostat, the turbo and charge air cooler pumps, and two worked-out figures (cooling.js): how
- *   hard it is working (flaps and fan together) and an estimate of the heat going into coolant and oil
+ *   valve or map thermostat, the turbo and charge air cooler pumps, the charge air side (intake and charge air,
+ *   the cooler's coolant by its pump, the DME's condensation estimate and limiter) and an estimate of the heat
+ *   going into coolant and oil (cooling.js)
  *
  *   Ready? tab (from Ready Check, #252): READY / NOT YET / TOO HOT for harder driving with the reason, cards for
  *     the oil, coolant, gearbox oil, 12 V battery, fuel range and tyre pressures with their bands, and the
@@ -249,6 +250,7 @@ mgu.run({
 
         /* ---------- tracking ---------- */
         let dmeX = {};               // the DME's other readings (dme_exhaust.js EXTRA), null where not known
+        let oilFuel = null;          // g of fuel the DME reckons is in the oil, as last read (the Cold starts tab)
         // the electric turbo coolant pump after a stop, as far as it is known (pumpState below)
         let pump = { fault: false, seen: null, on: false, left: 0 };
         let offAt = null, wasRun = false, planAtStop = null, pumpLast = null;
@@ -299,8 +301,9 @@ mgu.run({
             const dt = d.demo ? (lastT ? G.clamp(t - lastT, 0, 250) / 1000 : 0) : (lastM ? G.clamp(m - lastM, 0, 1000) / 1000 : 0);
             lastT = t; lastM = m;
             let fresh = { cat: null, after: null };
-            if (dme.want) dme.want(page === P.cool);
+            if (dme.want) dme.want(page === P.cool || page === P.cold);     // (Cold starts: the fuel in the oil)
             if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); dmeX = dme.extra(m); } else dmeX = {};
+            if (G.isNum(dmeX.oilFuel)) oilFuel = dmeX.oilFuel;
             pump = pumpState(d, m);
             turbo.pumpFor = pump.left;
             turbo.update(Object.assign({}, d, { catDme: fresh.cat, afterCatDme: fresh.after, pumpOn: pump.on }), dt);
@@ -494,12 +497,16 @@ mgu.run({
         function renderCold(cv, t) {
             const st = cs.stats(), pct = (n) => (st.starts ? Math.round(n * 100 / st.starts) + ' %' : '');
             const since = new Date(st.since), two = (n) => (n < 10 ? '0' : '') + n;
+            // the DME's own estimate of petrol and alcohol in the oil: what cold starts and short trips leave there
+            const fuelTxt = oilFuel === null ? '--' : oilFuel < 10 ? oilFuel.toFixed(1) : String(Math.round(oilFuel));
             [['Engine starts', st.starts, '', t.text], ['With cold oil', st.cold, 'under ' + Math.round(T(COLD_C)) + tU() + '  ' + pct(st.cold), t.cold],
-                ['Cold and revved', st.revved, 'past the safe rev limit  ' + pct(st.revved), t.warn]].forEach(([label, n, note, col], i) => {
-                const x = 24 + i * 523;
-                G.panel(cv, t, x, 44, 506, 180, null);
+                ['Cold and revved', st.revved, 'past the safe rev limit  ' + pct(st.revved), t.warn],
+                ['Fuel in the oil', fuelTxt, oilFuel === null ? 'read with the engine running' : 'grams, the engine unit\'s estimate', t.text]].forEach(([label, n, note, col], i) => {
+                const x = 24 + i * 392;
+                G.panel(cv, t, x, 44, 376, 180, null);
                 cv.text(label, x + 24, 86, 22, t.dim, { font: 'bold', spacing: 0.3 });
-                cv.text(String(n), x + 24, 172, 72, n ? col : t.dim, { font: 'num' });
+                cv.text(String(n), x + 24, 172, 72, n && n !== '--' ? col : t.dim, { font: 'num' });
+                if (i === 3 && oilFuel !== null) cv.text('g', x + 30 + cv.textWidth(String(n), 72, { font: 'num' }), 172, 26, t.dim);
                 cv.text(note, x + 24, 206, 20, t.dim);
             });
             const lp = G.panel(cv, t, 24, 240, 1552, 272, 'Latest starts');
@@ -574,10 +581,12 @@ mgu.run({
             const room = G.pageBottom(cv) - G.BOTTOM, half = Math.round(room / 2);
             const gb = gearT(d), warmG = settings.get('warmGearbox'), hasGb = G.isNum(gb);
             if (hasGb) {
-                // three gauges in the room of two: the oil (what matters most) gets the extra room below the page
-                gaugeSmall(cv, t, G.TOP, 144 + half, d.oil, 'Oil', warm);
-                gaugeSmall(cv, t, G.TOP + 161 + half, 144, d.coolant, 'Coolant', warmC);
-                gaugeSmall(cv, t, G.TOP + 322 + half, 145 - half, gb, 'Gearbox oil', warmG);
+                // three gauges in the room of two: the room below the page in thirds, so the three bars are the same
+                // height (the last panel is stretched by all of it, so it gives two thirds back here)
+                const third = Math.round(room / 3);
+                gaugeSmall(cv, t, G.TOP, 144 + third, d.oil, 'Oil', warm);
+                gaugeSmall(cv, t, G.TOP + 161 + third, 144 + third, d.coolant, 'Coolant', warmC);
+                gaugeSmall(cv, t, G.TOP + 322 + 2 * third, 145 - 2 * third, gb, 'Gearbox oil', warmG);
             } else {
                 gauge(cv, t, G.TOP, 225 + half, d.oil, 'Oil', warm);
                 gauge(cv, t, G.TOP + 242 + half, 225 - half, d.coolant, 'Coolant', warmC);
@@ -847,11 +856,23 @@ mgu.run({
             if (fan2) cv.text(fan2, fx - fr - 18, y0 + hh + 34, 20, t.dim, { align: 'right' });
             if (G.isNum(x.flap)) cv.text('flaps at ' + Math.round(x.flap) + '\u00B0' + (G.isNum(x.flapSet) && Math.abs(x.flapSet - x.flap) >= 2 ? ', moving to ' + Math.round(x.flapSet) + '\u00B0' : ''), 48, y0 + hh + 34, 20, t.dim);
 
-            // how hard it is working: flaps and fan together
-            G.segBar(cv, t, 24, G.TOP + 242 + half, 880, 225 - half, {
-                label: 'Cooling effort (flaps + fan)', value: eff, unit: '%', decimals: 0, min: 0, max: 100, step: 10, scale: { every: 20 }, color: GO,
-                zones: [{ from: 70, to: 90, color: 'warn' }, { from: 90, to: 100, color: 'crit' }],
-            });
+            // the charge air side and what else the DME says: two rows of figures
+            const Y0 = G.TOP + 242 + half;
+            G.panel(cv, t, 24, Y0, 880, 225 - half, 'Intercooler and air');
+            const cell = (col, rowN, label, value, c) => {
+                const cx = 48 + col * 212, cy = Y0 + 82 + rowN * 74 - (rowN ? half : 0) / 2;
+                cv.text(label, cx, cy, 19, t.dim, { font: 'bold', spacing: 0.3 });
+                cv.text(value, cx, cy + 34, 30, value === '--' ? t.dim : c || t.text, { font: 'bold' });
+            };
+            cell(0, 0, 'Intake air', deg(x.intake));
+            cell(1, 0, 'Charge air', deg(x.charge));
+            cell(2, 0, 'Intercooler coolant', deg(x.icTemp));
+            cell(3, 0, 'Outside', deg(d.ambient));
+            // (the factor's direction is not known yet: shown as the DME gives it, amber once it leaves where it rests)
+            cell(0, 1, 'Condensation', G.isNum(x.condWater) ? x.condWater.toFixed(1) + ' g' : '--', G.isNum(x.condWater) && x.condWater >= 1 ? t.warn : null);
+            cell(1, 1, 'Limiter factor', G.isNum(x.condLimit) ? x.condLimit.toFixed(2) : '--');
+            cell(2, 1, 'Fan electronics', deg(x.fanTemp));
+            cell(3, 1, 'Air pressure', G.isNum(x.airPress) ? Math.round(x.airPress) + ' hPa' : '--');
 
             const sp = G.panel(cv, t, 928, 44, 648, 468, null);
             const set = G.isNum(x.coolSet) ? x.coolSet : null, known = G.isNum(d.coolant);
@@ -885,11 +906,10 @@ mgu.run({
             const first = (a, b, c) => (G.isNum(a) ? a : G.isNum(b) ? b : G.isNum(c) ? c : null);
             pumpTile(cv, t, 952, 282, 'Turbo pump', pump.fault ? 'FAULT' : null, first(x.pump, x.pumpLin, x.pumpSpd), x.pumpTemp, x.pumpAmp, x.afterRun, run);
             pumpTile(cv, t, 1258, 282, 'Intercooler pump', null, first(x.icPump, x.icLin, x.icSpd), x.icTemp, x.icAmp, x.icAfter, run);
-            const airT = [G.isNum(x.intake) && 'intake air ' + deg(x.intake), G.isNum(x.charge) && 'charge air ' + deg(x.charge), G.isNum(d.ambient) && 'outside ' + deg(d.ambient)].filter(Boolean).join('   ');
-            if (airT) cv.text(airT, 952, 392, 20, t.dim);
+
 
             // trend: coolant and what leaves the radiator, last minutes
-            const gx = 952, gy = 424, gw = 600, gh = 66 + sp.h - 468;
+            const gx = 952, gy = 402, gw = 600, gh = 88 + sp.h - 468;
             const now0 = chist.length ? chist[chist.length - 1][0] : mono();
             const span = G.clamp(chist.length ? now0 - chist[0][0] : 0, 300000, 1200000);
             const X = (ts) => gx + gw - ((now0 - ts) / span) * gw, Y = (c) => gy + gh - G.clamp((c - 20) / 110, 0, 1) * gh;

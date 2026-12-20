@@ -100,8 +100,8 @@ class FakeDme {
     constructor() { this.state = 'reading'; }
     tick() {}
     fresh() { return { cat: null, after: null }; }
-    extra() { return Object.assign({}, dmeFake.x); }
-    times() { return Object.assign({ pump: null }, dmeFake.at); }
+    extra() { return Object.assign({}, dmeFake ? dmeFake.x : {}); }      // (an app left over from a withDme() block may still tick)
+    times() { return Object.assign({ pump: null }, dmeFake ? dmeFake.at : {}); }
     answers() { return {}; }
 }
 async function withDme(fn) {
@@ -265,14 +265,31 @@ const checks = [
         assert(t.some((x) => / kW$/.test(x)), 'no heat estimate');
         await withDme(async () => {
             await start();
-            dmeFake.x = { flap: 45, flapSet: 90, fan: 100, fanRpm: 1800, fanAmp: 20, radOut: 70, coolSet: 100, valve: 80, valveSet: 80, pump: 50, pumpTemp: 88, pumpAmp: 3.4, afterRun: 120, icPump: 0, icTemp: 41, intake: 30 };
+            dmeFake.x = { flap: 45, flapSet: 90, fan: 100, fanRpm: 1800, fanAmp: 20, radOut: 70, coolSet: 100, valve: 80, valveSet: 80, pump: 50, pumpTemp: 88, pumpAmp: 3.4, afterRun: 120, icPump: 0, icTemp: 41, intake: 30, condWater: 2.5, condLimit: 0.25, airPress: 1013 };
             drive(HOT, 30);
             await tab(2);
             t = await render();
-            ['50 % open', 'Fan 100 %', '1800 rpm  20 A', 'out 70°C', '100°C / 100°C', 'Heat management valve', '80 %', 'flaps at 45°, moving to 90°', 'will run on ~2 min', 'Working hard', '88°C  3.4 A', '41°C'].forEach((x) => assert(has(t, x), x + ': ' + t.join(' | ')));
+            ['50 % open', 'Fan 100 %', '1800 rpm  20 A', 'out 70°C', '100°C / 100°C', 'Heat management valve', '80 %', 'flaps at 45°, moving to 90°', 'will run on ~2 min', 'Working hard', '88°C  3.4 A', '41°C', 'Condensation', '2.5 g', 'Limiter factor', '0.25', '1013 hPa'].forEach((x) => assert(has(t, x), x + ': ' + t.join(' | ')));
             assert(has(t, '30°C'), 'the radiator takes out 30: ' + t.join(' | '));
             drive({ rpm: 0, torque: 0, oil: 100, coolant: 95, speed: 0, ambient: 20 }, 3);
             assert(has(await render(), 'Engine off - still cooling'));
+        });
+    }],
+    ['the Cold starts tab shows the fuel the DME reckons is in the oil, and keeps the last figure', async () => {
+        await start();
+        drive(GENTLE, 30);
+        await tab(4);
+        let t = await render();
+        assert(has(t, 'Fuel in the oil') && has(t, 'read with the engine running'), t.join(' | '));
+        await withDme(async () => {
+            await start();
+            dmeFake.x = { oilFuel: 37.4 };
+            drive(GENTLE, 5);
+            dmeFake.x = {};
+            drive(GENTLE, 5);
+            await tab(4);
+            t = await render();
+            assert(has(t, '37') && has(t, 'g'), t.join(' | '));
         });
     }],
     ['the Cluster page draws with no renderer, no log and no tool', async () => {

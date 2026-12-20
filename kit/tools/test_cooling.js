@@ -37,12 +37,12 @@ const checks = [
         assert(!asked.some((n) => COOL[n]), 'asked for cooling values unasked: ' + asked.join(' '));
         const base = asked.filter((n) => EXTRA[n]).length;
         asked.length = 0; dme.want(true);
-        for (let i = 0; i < 11; i++) await dme.ask(2000 + i * 1000);
-        assert.strictEqual(asked.filter((n) => EXTRA[n]).length, 11 * base, 'the others slowed down');
-        assert.strictEqual(asked.filter((n) => COOL[n]).length, 22);
+        for (let i = 0; i < 14; i++) await dme.ask(2000 + i * 1000);
+        assert.strictEqual(asked.filter((n) => EXTRA[n]).length, 14 * base, 'the others slowed down');
+        assert.strictEqual(asked.filter((n) => COOL[n]).length, 28);
         assert.strictEqual(new Set(asked.filter((n) => COOL[n])).size, Object.keys(COOL).length, 'each of them in turn');
-        assert.strictEqual(dme.extra(13000).radOut, 70);
-        assert.strictEqual(dme.extra(13000).fanRpm, null, 'a fan speed that cannot be is not shown');
+        assert.strictEqual(dme.extra(16000).radOut, 70);
+        assert.strictEqual(dme.extra(16000).fanRpm, null, 'a fan speed that cannot be is not shown');
         assert(!('radOut' in dme.answers()), 'the report lists the heat model\'s values only');
         asked.length = 0; dme.want(false);
         await dme.ask(20000);

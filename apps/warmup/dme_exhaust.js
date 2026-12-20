@@ -106,6 +106,14 @@ const COOL = {
     icAmp: one('40E7', { bytes: 1, at: 2, factor: 0.2, min: 0, max: 40 }),                   // charge air cooler pump current, A
     intake: one('580F', { bytes: 1, factor: 0.75, offset: -48, min: -40, max: 150 }),        // intake air, C
     charge: one('59D4', { factor: 0.0234375, offset: -273.15, min: -40, max: 200 }),         // charge air before the throttle, C
+    // water in the charge air cooler: compressed humid air condenses on a cooler that is colder than its dew
+    // point, and the DME holds the filling back while it thinks there is some to draw through
+    condWater: one('5564', { factor: 0.015625, min: 0, max: 1024 }),                         // g that can have condensed there
+    condLimit: one('5563', { factor: 0.00003052, min: 0, max: 2.01 }),                       // its blend factor towards the filling limit
+    airPress: one('4201', { factor: 0.0390625, min: 500, max: 1100 }),                       // ambient pressure, hPa
+    // petrol and alcohol the DME reckons is in the engine oil (cold starts and short trips put it there, a long
+    // hot drive boils it off): for the Cold starts tab, which asks with want() too
+    oilFuel: one('593A', { factor: 0.02133333, min: 0, max: 1400 }),                         // g
     flap1: one('6413', {}),                                                                  // drive of air flap 1 (raw: not yet understood)
     flap2: one('6414', {}),                                                                  // ... and of air flap 2
 };
