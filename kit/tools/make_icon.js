@@ -1,7 +1,7 @@
 'use strict';
 /**
  * make_icon.js <glyph> <out.png> - 140x140 app tile icon in the HMI's style
- * (white line art on transparent, one accent element). Glyphs: gauge, flag,
+ * (white line art on transparent, one accent element). Glyphs: gauge, flag, history,
  * engine, battery, service, doom, ..., or any 1-3 characters (drawn as text).
  */
 const fs = require('fs');
@@ -89,6 +89,18 @@ if (glyph === 'gauge') {
     c.roundRect(118, 58, 12, 24, 3, W);
     for (let i = 0; i < 3; i++) c.roundRect(22 + i * 22, 52, 16, 36, 3, i < 2 ? '#2fd27a' : W);
     c.polyline([[96, 46], [84, 72], [100, 72], [88, 96]], 6, A);
+} else if (glyph === 'history') {
+    // a clock run backwards (the car's past): the ring open at the top left with an arrow head there, the hands, one in the accent
+    c.arc(70, 72, 42, 50, -40, 262, W, { round: true });
+    {
+        // the head: its tip a little on from the ring's end, against the clock, two barbs back from it
+        const [ex, ey] = pt(70, 72, 46, -40), tx = -Math.cos(rad(-40)), ty = -Math.sin(rad(-40)), ax = ex + tx * 8, ay = ey + ty * 8;
+        [-42, 42].forEach((d) => { const co = Math.cos(rad(d)), si = Math.sin(rad(d)), bx = -tx * co + ty * si, by = -tx * si - ty * co; c.line(ax, ay, ax + bx * 24, ay + by * 24, 8, W); });
+    }
+    c.line(70, 72, 70, 44, 7, W);
+    { const [hx, hy] = pt(70, 72, 24, 115); c.line(70, 72, hx, hy, 7, A); }
+    c.circle(70, 72, 7, W);
+    c.fillRect(40, 128, 60, 6, W);
 } else if (glyph === 'wrench') {
     // wrench (service) + oil drop
     c.line(36, 104, 86, 54, 14, W);

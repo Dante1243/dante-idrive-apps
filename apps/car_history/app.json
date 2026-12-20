@@ -1,0 +1,43 @@
+{
+  "id": "car_history",
+  "title": "Car History",
+  "description": "What the engine unit keeps about the car's life, read only: the odometer as the cluster and the engine unit have it, engine hours and a worked-out average speed, starts, the last five days' kilometres, how hot the oil and gearbox oil have run, super-knock and misfire counters, catalyst ageing, spark plugs, fuel in the oil, distance and consumption by driving mode, the oil's and the battery's record, remote start's hours, what stands out in plain words, and the whole reading as a QR code for a phone. For the Bosch DME8 / MG1 engine units (B38, B48, B58).",
+  "version": "1.0.0",
+  "vendor": "dante",
+  "mguHmi": ["ID7"],
+  "requires": { "idrive7-renderd": "2.1.15" },
+  "loggingId": "OAA5",
+  "iconGlyph": "history",
+  "signals": {
+    "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
+      "_instances": "SystemFunctionsInternalTasuInst1",
+      "_methods": ["sendTasuRequest"],
+      "_broadcasts": ["sendTasuResponse"]
+    },
+    "de.bmw.infotainment.KombiIF": {
+      "_optional": "the cluster's odometer, to hold against the engine unit's",
+      "statusRangeTankStatus": "rs"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "Car History",
+      "buttons": [
+        ["BTN_READ", "Read again"],
+        ["BTN_QR", "Report as QR"],
+        ["BTN_PAGE", "Next page"],
+        ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {"key": "theme", "label": "Colour theme", "type": "choice", "default": "m_tricolour",
+     "options": [["m_red", "M Red"], ["m_tricolour", "M Tricolour"], ["ice", "Ice White"], ["amber", "Night Amber"]]},
+    {"key": "layout", "label": "Screen layout", "type": "choice", "default": "full",
+     "options": [["full", "Full screen"], ["standard", "Standard"]]},
+    {"key": "renderer", "label": "Renderer", "type": "choice", "default": "auto",
+     "options": [["auto", "GPU 60 fps (default)"], ["software", "Software"]]}
+  ]
+}
