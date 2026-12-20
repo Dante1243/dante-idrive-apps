@@ -19,7 +19,9 @@
  * level so far wins. Rises are taken at once: they are fills.
  *
  *   const tank = new Tank({ signals: ctx.signals, log });
- *   tank.tick(Date.now());     // call often; it paces itself
+ *   tank.tick(Date.now());     // asks the engine unit; call often, it paces itself. Not called: nothing is
+ *                              // asked, and the level is the cluster's alone (main.js: only while the screen shows)
+ *   tank.onGauge = (litres, km, now) => ...   // every reading the cluster sends (watch.js: the fills seen)
  *   tank.now(Date.now())       // { v, src: 'dme1' | 'kombi', settled, dme, kombi, ignored } or null when
  *                              // nothing is fresh; dme / kombi: each source's own reading (null when not
  *                              // fresh), ignored: { v, src } of a drop not believed, or null
@@ -50,17 +52,20 @@ class Tank {
         this.ignored = null;         // { v, src, held }: a drop not believed yet, and for how many s of readings
         this.live = 0;               // s of readings since the level last moved
         this.busy = false; this.lastAsk = -1e12; this.misses = 0;
+        this.onGauge = opts.onGauge || null;
         if (this.signals && this.signals.watch) {
-            this.signals.watch(KOMBI, '1', {
-                statusRangeTankStatus: (s) => {
-                    const v = s && s.fluidLevelFuelTank;
-                    if (typeof v === 'number' && v >= 0 && v < 255) this.kombi = { v, at: Date.now() };
-                    // the odometer comes in the same message (cost per 100 km)
-                    const km = s && Number(s.mileageKilometre);
-                    if (isFinite(km) && km > 0 && km < 2000000) this.odo = km;
-                },
-            }, this.log).catch(() => {});
+            Promise.resolve(this.signals.watch(KOMBI, '1', { statusRangeTankStatus: (s) => this.gauge(s, Date.now()) }, this.log)).catch(() => {});
         }
+    }
+
+    /** The cluster's message: the gauge's litres, and the odometer that comes with it (cost per 100 km). */
+    gauge(s, now) {
+        // (0 l is also what a cluster says before it has read its sender: not a level)
+        const v = s && s.fluidLevelFuelTank, ok = typeof v === 'number' && v > 0 && v < 255;
+        if (ok) this.kombi = { v, at: now };
+        const km = s && Number(s.mileageKilometre);
+        if (isFinite(km) && km > 0 && km < 2000000) this.odo = km;
+        if (ok && this.onGauge) { try { this.onGauge(v, this.odo, now); } catch (e) { this.log.warn('tank: ' + (e && e.message || e)); } }
     }
 
     _reader() {
@@ -79,6 +84,7 @@ class Tank {
 
     tick(now) {
         // a DME that never answers (asleep with the ignition off) is asked only every 20 s
+        if (now < this.lastAsk) this.lastAsk = -1e12;          // (the head unit's clock was set back)
         if (this.busy || now - this.lastAsk < (this.misses >= 3 ? 20000 : POLL_MS)) return;
         this.lastAsk = now; this.busy = true;
         this.ask(now).catch(() => {}).then(() => { this.busy = false; });
@@ -94,12 +100,13 @@ class Tank {
 
     /** The litres now (see the top of this file), or null. Calling it again changes nothing. */
     now(now) {
-        const fresh = (x) => x && now - x.at <= FRESH_MS;
+        // (a reading from after now: the clock was set back since, and its age is not known)
+        const fresh = (x) => x && now >= x.at && now - x.at <= FRESH_MS;
         const cands = [];
         [['dme1', this.dme], ['kombi', this.kombi]].forEach(([src, x]) => {
             if (!fresh(x)) { this.recent[src] = []; return; }
             const r = this.recent[src];
-            if (x.at !== this.seen[src]) { this.seen[src] = x.at; r.push(x.v); if (r.length > KEEP) r.shift(); }
+            if (x.at !== this.seen[src] || !r.length) { this.seen[src] = x.at; r.push(x.v); if (r.length > KEEP) r.shift(); }
             const s = r.slice().sort((a, b) => a - b);
             cands.push({ src, v: s[s.length >> 1], at: x.at, settled: s.length >= 3 && s[s.length - 1] - s[0] <= SETTLED });
         });

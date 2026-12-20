@@ -11,9 +11,9 @@
  *   fullTank(v0, e0, target, hi, lo, cap)       -> both fuels, filling the tank and landing on target
  *       hi: the ethanol fraction of E85 (pump E85 is often less than 0.85: a setting), lo: of 98
  *
- *   const b = new Book(saved)                   // { e, set, log }: the tank's book, saved by the app
+ *   const b = new Book(saved)                   // { e, known, log, fill, track }: the tank's book, saved by the app
  *   b.refuel({ fuel, litres, vAfter, eFuel })   // mixes a fill in; vAfter = the tank after it
- *   b.start / b.done(poured, vNow) / b.cancel   // the guided fill at the pump (see Book below)
+ *   b.start / b.done(poured, extra) / b.cancel  // the guided fill at the pump (see Book below)
  *   b.trackStart / trackDone / trackFeed        // a fill the car measures: the level before and after
  *   b.undo()                                    // the last fill taken back out
  */
@@ -72,9 +72,10 @@ class Book {
         const s = saved || {};
         this.e = isNum(s.e) ? s.e : 0;
         this.known = !!s.known;
-        this.log = Array.isArray(s.log) ? s.log.slice(0, 100) : [];
-        this.fill = s.fill && typeof s.fill === 'object' ? s.fill : null;
-        this.track = s.track && typeof s.track === 'object' ? s.track : null;
+        // (a file that is not what this wrote must not stop the app: what cannot be used is left out)
+        this.log = (Array.isArray(s.log) ? s.log : []).filter(okEntry).slice(0, 100);
+        this.fill = okFill(s.fill) ? s.fill : null;
+        this.track = okTrack(s.track) ? s.track : null;
     }
 
     toJSON() { return { e: this.e, known: this.known, log: this.log, fill: this.fill, track: this.track }; }
@@ -138,7 +139,10 @@ class Book {
         }
         this.fill = { kind, order: order.slice(), n: 0, v: v0, target, fuels: Object.assign({}, fuels), cap, poured: [] };
         this._plan();
-        return this.step();
+        // (nothing to pump: no fill is under way)
+        const s = this.step();
+        if (!s) this.fill = null;
+        return s;
     }
 
     /** What to pump now, or null when the fill is over. */
@@ -194,6 +198,19 @@ class Book {
 }
 
 function round(x, d) { const k = Math.pow(10, d); return Math.round(x * k) / k; }
+
+/* what a saved book has to hold to be used: a log entry, a guided fill under way, a measured fill under way */
+const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+function okEntry(x) {
+    if (!isObj(x) || !isNum(x.at) || !isNum(x.eAfter)) return false;
+    return !!x.reset || (isNum(x.litres) && isNum(x.vAfter) && isNum(x.eBefore) && typeof x.fuel === 'string');
+}
+function okFill(f) {
+    return isObj(f) && (f.kind === 'top' || f.kind === 'full') && Array.isArray(f.order) && f.order.every((x) => typeof x === 'string') &&
+        isNum(f.n) && f.n >= 0 && isNum(f.v) && isNum(f.target) && isNum(f.cap) && isNum(f.plan) && isObj(f.fuels) && isNum(f.fuels.E85) && isNum(f.fuels['98']) &&
+        Array.isArray(f.poured) && f.poured.every((q) => isObj(q) && isNum(q.litres) && typeof q.fuel === 'string');
+}
+function okTrack(k) { return isObj(k) && typeof k.fuel === 'string' && isNum(k.v0); }
 
 /* ---------- the owner's limits: the range they want, and what their tune can take ---------- */
 

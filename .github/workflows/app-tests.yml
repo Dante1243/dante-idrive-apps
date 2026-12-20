@@ -70,6 +70,7 @@ jobs:
       - run: node kit/tools/test_cluster_render.js
       - run: node kit/tools/test_slot_lab.js
       - run: node kit/tools/test_e85.js
+      - run: node kit/tools/test_e85_app.js
       - run: node kit/tools/test_draggy.js
       - run: node kit/tools/test_dyno.js
       - run: node kit/tools/test_brake_test.js
@@ -191,3 +192,6 @@ jobs:
       - run: node kit/tools/test_safe_boot.js
       - run: node kit/tools/test_panic.js
       - run: node kit/tools/test_signal_hunter.js
+      # this fork's own: E85 Blend runs from the head unit's start, in the background
+      - run: node kit/tools/test_e85.js
+      - run: node kit/tools/test_e85_app.js
