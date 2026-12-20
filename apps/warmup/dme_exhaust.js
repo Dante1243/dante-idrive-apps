@@ -33,12 +33,24 @@
  * see the after-run happen; while the pump is reported running it goes on, to AFTER_OFF_MAX_MS at
  * most. Then it is silent until the engine runs again.
  *
+ * The link underneath (kit/readonly-diag.js) stops asking a unit that did not answer five requests in
+ * a row until it is woken: a DME still starting up, or a transport busy with another app, would
+ * otherwise leave this reader with nothing for the rest of the drive. So each round wakes it first.
+ * And a value that got no reply at all (the DME busy) is not taken for one the DME does not have: only
+ * a refusal counts towards leaving it for 10 minutes; silence is tried again within a minute.
+ *
+ * The Cooling tab's own values (COOL below: radiator outlet, the coolant's target, the heat management
+ * valve or map thermostat, the fan's speed and current, the charge air cooler's pump, intake air) are
+ * asked only while that tab shows, dme.want(true): two more a second, on top of the two above, whose
+ * pace stays as it was. extra() and times() give them like the rest; answers() is EXTRA only.
+ *
  * A value outside what its EXTRA entry allows is not used, but it is not "no answer" either: the log
  * says what came, and answers() says 'odd'. A value that has answered once is never given up on.
  */
 const DME = 0x12;
-const POLL_MS = 1000, RETRY_MS = 30000, FRESH_MS = 3000, GIVE_UP = 5;
+const POLL_MS = 1000, RETRY_MS = 30000, FRESH_MS = 5000, GIVE_UP = 5;
 const EXTRA_PER_ASK = 2, EXTRA_FRESH_MS = 30000, EXTRA_GIVE_UP = 3, EXTRA_RETRY_MS = 600000;
+const EXTRA_QUIET = 6, EXTRA_QUIET_MS = 60000;     // no reply at all this often in a row: left for a minute
 const AFTER_OFF_MS = 180000, AFTER_OFF_MAX_MS = 660000, AFTER_POLL_MS = 2000;
 
 const CAT = [
@@ -68,6 +80,30 @@ const EXTRA = {
     lambda: one('5889', { factor: 0.000244140625, min: 0.4, max: 16.1 }),     // measured lambda (16 = fuel cut off)
     stood: one('5823', {}),                                                   // s the engine had stood
 };
+// the Cooling tab's own (dme.want): the same description; which of them a given car answers shows on the tab
+const COOL = {
+    radOut: one('5890', { bytes: 1, factor: 0.75, offset: -48, min: -40, max: 140 }),        // coolant leaving the radiator, C
+    coolSet: one('4310', { signed: true, factor: 0.01, min: 20, max: 130 }),                 // the coolant temperature the DME aims for
+    valve: one('595A', { signed: true, factor: 0.01220703125, min: -5, max: 105 }),          // heat management valve, % (B48TU, B58TU)
+    valveSet: one('57C6', { signed: true, factor: 0.01220703125, min: -5, max: 105 }),       // ... and where the DME wants it
+    kft: one('64C9', { signed: true, factor: 0.01, min: -1, max: 101 }),                     // map thermostat heater, % (engines with one)
+    fanRpm: one('6509', { bytes: 1, factor: 20, min: 0, max: 5100 }),                        // fan speed asked for over LIN, rpm
+    fanAmp: one('5950', { bytes: 1, offset: -55, min: -5, max: 120 }),                       // fan current, A
+    fanTemp: one('5952', { bytes: 1, offset: -55, min: -40, max: 150 }),                     // the fan's own electronics, C
+    icPump: one('6506', { signed: true, factor: 0.01, min: -1, max: 101 }),                  // charge air cooler pump, %
+    icAfter: one('59DC', { min: 0, max: 3600 }),                                             // s it is to run on
+    // each electric pump's own electronics, which sit in its coolant: the nearest thing to a temperature of
+    // the low temperature circuit, which has no coolant sensor of its own (a little above the coolant itself)
+    pumpTemp: one('560A', { signed: true, offset: -50, min: -40, max: 160 }),                // turbo coolant pump, C
+    icTemp: one('560F', { signed: true, offset: -50, min: -40, max: 160 }),                  // charge air cooler pump, C
+    pumpAmp: one('40E6', { bytes: 1, at: 2, factor: 0.2, min: 0, max: 40 }),                 // turbo coolant pump current, A
+    icAmp: one('40E7', { bytes: 1, at: 2, factor: 0.2, min: 0, max: 40 }),                   // charge air cooler pump current, A
+    intake: one('580F', { bytes: 1, factor: 0.75, offset: -48, min: -40, max: 150 }),        // intake air, C
+    charge: one('59D4', { factor: 0.0234375, offset: -273.15, min: -40, max: 200 }),         // charge air before the throttle, C
+    flap1: one('6413', {}),                                                                  // drive of air flap 1 (raw: not yet understood)
+    flap2: one('6414', {}),                                                                  // ... and of air flap 2
+};
+const ALL = Object.assign({}, EXTRA, COOL);
 const AFTER_OFF = ['pump', 'pumpRpm', 'afterRun', 'pumpFault', 'fan'];
 
 class DmeExhaust {
@@ -77,11 +113,13 @@ class DmeExhaust {
         this.log = opts.log || { info() {}, warn() {} };
         this.signals = opts.signals;
         this.reader = opts.reader || null;
+        this.link = opts.link || null;                 // (tests: anything with silent(ecu) / wake(ecu))
         this.cat = null; this.after = null;            // { v, at }
         this.misses = 0; this.busy = false; this.lastAsk = -1e12; this.state = 'off';
         this.found = {};                               // which candidate answered, for the log
         this.x = {};                                   // name -> { v, at, miss, next }: the EXTRA values
         this.turn = 0; this.ranAt = null;
+        this.turn2 = 0; this.cool = false;             // the Cooling tab's values: asked only while it wants them
     }
 
     _reader() {
@@ -91,6 +129,7 @@ class DmeExhaust {
             const { DidReader } = require('./kit/dids');
             const link = new ReadOnlyDiag(this.signals, this.log);
             this._init = link.init().catch(() => {});
+            this.link = link;
             this.reader = new DidReader(link, { ecu: DME });
         } catch (e) {
             this.state = 'unavailable';
@@ -120,16 +159,38 @@ class DmeExhaust {
         this.ask(now).catch(() => {}).then(() => { this.busy = false; });
     }
 
+    /** The Cooling tab shows (or no longer does): ask for its values too, or stop. */
+    want(on) { this.cool = !!on; }
+
+    /** The link skips a unit that was silent five times in a row: ask it again. */
+    _wake() {
+        const l = this.link;
+        try { if (l && typeof l.wake === 'function' && (!l.silent || l.silent(DME))) l.wake(DME); } catch (e) { /* never */ }
+    }
+
+    /** Did the last request for this value get no reply at all (as against a refusal)? */
+    _quiet(rd, c) {
+        const r = rd.raws && rd.raws[DME + ':' + c.did];
+        return !!r && r.why === 'no reply';
+    }
+
     /** The next EXTRA_PER_ASK of names whose turn it is; one that never answers is left for 10 minutes. */
-    async more(now, names) {
+    async more(now, names, second) {
         const rd = this._reader();
         if (this._init) { await this._init; this._init = null; }
+        this._wake();
         for (let n = 0, tried = 0; n < EXTRA_PER_ASK && tried < names.length; tried++) {
-            const name = names[this.turn++ % names.length];
-            const e = this.x[name] || (this.x[name] = { v: null, at: -1e12, miss: 0, next: -1e12, odd: null });
+            const name = names[(second ? this.turn2++ : this.turn++) % names.length];
+            const e = this.x[name] || (this.x[name] = { v: null, at: -1e12, miss: 0, quiet: 0, next: -1e12, odd: null });
             if (now < e.next) continue;
             n++;
-            const v = await rd.value(name, EXTRA[name]), ok = EXTRA[name].ok, id = 'DME ' + name + ' (' + EXTRA[name][0].did + '): ';
+            const v = await rd.value(name, ALL[name]), ok = ALL[name].ok, id = 'DME ' + name + ' (' + ALL[name][0].did + '): ';
+            if (v === null && this._quiet(rd, ALL[name][0])) {
+                // the DME busy, or the transport: not a value this car lacks
+                if (++e.quiet >= EXTRA_QUIET) { e.quiet = 0; e.next = now + EXTRA_QUIET_MS; }
+                continue;
+            }
+            e.quiet = 0;
             if (v === null) {
                 // one that has answered before is only busy or asleep now: it keeps its turn
                 if (++e.miss >= EXTRA_GIVE_UP && e.at < 0 && e.odd === null) { if (e.miss === EXTRA_GIVE_UP) this.log.info(id + 'no answer'); e.next = now + EXTRA_RETRY_MS; }
@@ -149,6 +210,7 @@ class DmeExhaust {
     async ask(now) {
         const rd = this._reader();
         if (this._init) { await this._init; this._init = null; }
+        this._wake();
         const cat = await rd.value('cat', CAT);
         const after = await rd.value('after', AFTER);
         const t = now === undefined ? Date.now() : now;
@@ -162,6 +224,7 @@ class DmeExhaust {
             if (this.state !== 'reading') this.log.info('DME exhaust temperatures: reading (catalyst ' + (cat === null ? '-' : cat.toFixed(0)) + ', after ' + (after === null ? '-' : after.toFixed(0)) + ' C)');
             this.misses = 0; this.state = 'reading';
             await this.more(t, Object.keys(EXTRA));
+            if (this.cool) await this.more(t, Object.keys(COOL), true);
         }
     }
 
@@ -175,14 +238,14 @@ class DmeExhaust {
     /** When each EXTRA value was last read (the 'now' given to tick), null if never: to count a reading once. */
     times() {
         const out = {};
-        for (const name of Object.keys(EXTRA)) { const e = this.x[name]; out[name] = e && e.at > -1e12 ? e.at : null; }
+        for (const name of Object.keys(ALL)) { const e = this.x[name]; out[name] = e && e.at > -1e12 ? e.at : null; }
         return out;
     }
 
     /** The EXTRA values by name: a number while it is at most 30 s old, else null. */
     extra(now) {
         const out = {};
-        for (const name of Object.keys(EXTRA)) { const e = this.x[name]; out[name] = e && now - e.at <= EXTRA_FRESH_MS ? e.v : null; }
+        for (const name of Object.keys(ALL)) { const e = this.x[name]; out[name] = e && now - e.at <= EXTRA_FRESH_MS ? e.v : null; }
         return out;
     }
 
@@ -192,4 +255,4 @@ class DmeExhaust {
     }
 }
 
-module.exports = { DmeExhaust, CAT, AFTER, EXTRA, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS, AFTER_OFF_MAX_MS, AFTER_POLL_MS };
+module.exports = { DmeExhaust, CAT, AFTER, EXTRA, COOL, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS, AFTER_OFF_MAX_MS, AFTER_POLL_MS };

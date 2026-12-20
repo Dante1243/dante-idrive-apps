@@ -21,6 +21,11 @@
  *   - cool-down: where the bearing housing would peak if you switched off now, and how long until
  *     that is under the limit
  *
+ *   Cooling tab (this fork): what the car is doing to get rid of heat, as its DME says it (dme_exhaust.js COOL,
+ *   asked only while the tab shows): the grille air flaps, the radiator in and out, the fan, the heat management
+ *   valve or map thermostat, the turbo and charge air cooler pumps, and two worked-out figures (cooling.js): how
+ *   hard it is working (flaps and fan together) and an estimate of the heat going into coolant and oil
+ *
  *   Ready? tab (from Ready Check, #252): READY / NOT YET / TOO HOT for harder driving with the reason, cards for
  *     the oil, coolant, gearbox oil, 12 V battery, fuel range and tyre pressures with their bands, and the
  *     turbo cool-down (the heat model's) with rpm and power over the last 3 minutes (ready.js)
@@ -56,6 +61,7 @@ const { ClusterBadge } = require('./cluster_badge');
 const { TurboThermal } = require('./turbo_thermal');
 const { DmeExhaust } = require('./dme_exhaust');
 const { TurboReport } = require('./turbo_report');
+const Cooling = require('./cooling');
 const { qrLogSheet } = require('./kit/qrlog');
 const fs = require('fs');
 const path = require('path');
@@ -71,8 +77,8 @@ const TYPICAL = { oil: { drive: 4, idle: 1.5 }, coolant: { drive: 7, idle: 3 }, 
 const HIST = { oil: 1, coolant: 2, gearbox: 5 };   // a value's place in a hist entry
 const GEAR_HOT = 125;                      // deg C: ease off
 const GEAR_C = '#b98cff';                  // the gearbox's colour in the trend
-const TABS = ['Warm-up', 'Turbo', 'Ready?', 'Cold starts', 'Drives', 'Cluster'];
-const P = { warm: 0, turbo: 1, ready: 2, cold: 3, drives: 4, cluster: 5 };
+const TABS = ['Warm-up', 'Turbo', 'Cooling', 'Ready?', 'Cold starts', 'Drives', 'Cluster'];
+const P = { warm: 0, turbo: 1, cool: 2, ready: 3, cold: 4, drives: 5, cluster: 6 };
 const G0 = 9.80665, CONFIRM_MS = 5000;
 const KOMBI = 'de.bmw.infotainment.KombiIF', TPMS = 'de.bmw.infotainment.vehicle.TPMS';
 const CDS = 'de.bmw.infotainment.vehicle.CDS';
@@ -280,6 +286,7 @@ mgu.run({
         }
         const hist = [];             // [t, oil, coolant, rpm, speed, gearbox] every 5 s, 20 min; t = steady clock (mono)
         const thist = [];            // [t, housing, downpipe], the same
+        const chist = [];            // [t, coolant, radiator outlet, effort %], the same: the Cooling tab's trend
         const power = [];            // [wall t, rpm, kW] every second, 3 min: the Ready? tab's cool-down chart
         let lastHist = 0, lastT = 0, lastM = 0, lastRealM = 0, lastLog = 0, lastKeep = 0, lastPow = 0;
         const QUIET_MS = 1000, STALE_MS = 10000, SETTLED_MS = 900000;
@@ -292,6 +299,7 @@ mgu.run({
             const dt = d.demo ? (lastT ? G.clamp(t - lastT, 0, 250) / 1000 : 0) : (lastM ? G.clamp(m - lastM, 0, 1000) / 1000 : 0);
             lastT = t; lastM = m;
             let fresh = { cat: null, after: null };
+            if (dme.want) dme.want(page === P.cool);
             if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); dmeX = dme.extra(m); } else dmeX = {};
             pump = pumpState(d, m);
             turbo.pumpFor = pump.left;
@@ -310,6 +318,8 @@ mgu.run({
             if (m - lastHist > 5000 && (G.isNum(d.oil) || G.isNum(d.coolant))) {
                 lastHist = m; hist.push([m, d.oil, d.coolant, d.rpm, d.speed, gearT(d)]);
                 if (G.isNum(turbo.Th)) thist.push([m, turbo.Th, turbo.downpipe]);
+                chist.push([m, d.coolant, dmeX.radOut, Cooling.effort(dmeX)]);
+                while (chist.length > 240) chist.shift();
                 while (hist.length > 240) hist.shift();
                 while (thist.length > 240) thist.shift();
             }
@@ -548,6 +558,11 @@ mgu.run({
                 G.frame(cv, t, TABS, P.turbo, [d.demo && { text: 'DEMO' }]);
                 return ui.image('MAIN_GFX', cv);
             }
+            if (page === P.cool) {
+                drawCooling(cv, t, d);
+                G.frame(cv, t, TABS, P.cool, [d.demo && { text: 'DEMO' }]);
+                return ui.image('MAIN_GFX', cv);
+            }
             if (page === P.cluster) {
                 drawCluster(cv, t, d);
                 G.frame(cv, t, TABS, P.cluster, [d.demo && { text: 'DEMO' }]);
@@ -753,6 +768,133 @@ mgu.run({
             cv.fillRect(gx + 450, gy - 20, 22, 4, t.cold); cv.text('Downpipe', gx + 480, gy - 11, 20, t.dim, { font: 'bold' });
             [[1, t.oil || t.accent], [2, t.cold]].forEach(([i, c]) => {
                 const pts = thist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx);
+                if (pts.length > 1) cv.polyline(pts, 3, c);
+            });
+            cv.fillRect(gx, gy + gh, gw, 1, withAlpha(t.tick, 0.5));
+        }
+
+        /* ---------- cooling page: what the car is doing to get rid of heat, as its DME says it ---------- */
+        /** A grille flap from the side: slats on end shut, lying flat open. */
+        function slats(cv, t, x, y, h, open, c) {
+            const n = 5, pitch = h / n, a = (open === null ? 0 : open / 100) * Math.PI / 2, len = pitch * 0.96;
+            for (let i = 0; i < n; i++) {
+                const cy = y + pitch * (i + 0.5), dx = Math.sin(a) * len / 2, dy = Math.cos(a) * len / 2;
+                cv.line(x - dx, cy - dy, x + dx, cy + dy, 7, c);
+            }
+        }
+        /** Air on its way in: more and brighter streaks the more gets through. */
+        function airIn(cv, t, x0, x1, y, h, share) {
+            if (!(share > 0.03)) return;
+            const n = 3, ph = (mono() / 900) % 1;
+            for (let i = 0; i < n; i++) {
+                const yy = y + h * (i + 0.5) / n, off = ((ph + i / n) % 1) * (x1 - x0 - 50);
+                cv.line(x0 + off, yy, x0 + off + 50, yy, 3, withAlpha(t.cold, 0.25 + 0.6 * share));
+            }
+        }
+        /** An electric coolant pump: the housing with its outlet, the impeller turning as fast as it is driven. */
+        function pumpTile(cv, t, x, y, name, fault, drive, temp, amp, after, run) {
+            const w = 294, h = 86, on = !fault && G.isNum(drive) && drive > 5, c = fault ? t.crit : on ? GO : t.dim;
+            cv.roundRect(x, y, w, h, 10, withAlpha(t.text, 0.05));
+            const cx = x + 44, cy = y + 46, r = 27;
+            cv.fillRect(cx, cy - r, r + 12, 12, withAlpha(c, on ? 0.9 : 0.6));                  // the outlet, off the top of the housing
+            cv.arc(cx, cy, r - 5, r, 0, 360, withAlpha(c, on ? 0.9 : 0.6));
+            const turn = on ? (mono() / 1000) * (0.5 + drive / 100 * 3) * 360 : 15;
+            for (let i = 0; i < 5; i++) { const a = turn + i * 72; cv.arc(cx, cy, 7, r - 8, a, a + 30, withAlpha(c, on ? 0.75 : 0.4)); }
+            cv.circle(cx, cy, 6, c);
+            cv.text(name, x + 88, y + 28, 20, t.dim, { font: 'bold', spacing: 0.3 });
+            const v = fault || (!G.isNum(drive) ? '--' : on ? Math.round(drive) + ' %' : 'off');
+            cv.text(v, x + 88, y + 62, 30, fault ? t.crit : on ? GO : G.isNum(drive) ? t.text : t.dim, { font: 'bold' });
+            const side = [G.isNum(temp) && Math.round(T(temp)) + tU(), G.isNum(amp) && on && amp.toFixed(1) + ' A'].filter(Boolean).join('  ');
+            if (side) cv.text(side, x + w - 12, y + 60, 20, t.dim, { align: 'right' });
+            if (G.isNum(after) && after > 0 && (run || on)) cv.text((run ? 'will run on ' : 'runs on ') + shortTime(after), x + w - 12, y + 80, 17, t.dim, { align: 'right' });
+        }
+        function drawCooling(cv, t, d) {
+            const room = G.pageBottom(cv) - G.BOTTOM, half = Math.round(room / 2);
+            const x = dmeX, run = G.isNum(d.rpm) && d.rpm > 300;
+            const open = Cooling.flapOpen(x.flap), eff = Cooling.effort(x), fanOn = G.isNum(x.fan) && x.fan > 1;
+            const pct = (v) => (G.isNum(v) ? Math.round(v) + ' %' : '--');
+            const deg = (v) => (G.isNum(v) ? Math.round(T(v)) + tU() : '--');
+
+            // the air path from the side: flaps, radiator, fan
+            const ap = G.panel(cv, t, 24, G.TOP, 880, 225 + half, 'Air through the front');
+            const y0 = G.TOP + 62, hh = 118 + half;
+            const fc = open === null ? t.dim : open > 5 ? GO : t.text;
+            airIn(cv, t, 48, 150, y0, hh / 2 - 6, open === null ? 0 : open / 100);
+            airIn(cv, t, 48, 150, y0 + hh / 2 + 6, hh / 2 - 6, open === null ? 0 : open / 100);
+            slats(cv, t, 180, y0, hh / 2 - 6, open, fc);
+            slats(cv, t, 180, y0 + hh / 2 + 6, hh / 2 - 6, open, fc);
+            cv.text('Upper flap', 212, y0 + 24, 22, t.dim, { font: 'bold', spacing: 0.3 });
+            cv.text('Lower flap', 212, y0 + hh / 2 + 30, 22, t.dim, { font: 'bold', spacing: 0.3 });
+            const flapTxt = (st) => (open === null ? '--' : (open < 3 ? 'Shut' : open > 97 ? 'Open' : Math.round(open) + ' % open') + (G.isNum(st) && st > 0 ? '  (status ' + st + ')' : ''));
+            cv.text(flapTxt(x.flapUpper), 212, y0 + 54, 28, fc, { font: 'bold' });
+            cv.text(flapTxt(x.flapLower), 212, y0 + hh / 2 + 60, 28, fc, { font: 'bold' });
+            // the radiator: hot coolant in at the top, what leaves at the bottom
+            const rx = 500, rw = 46;
+            const heat = (c) => (!G.isNum(c) ? t.dim : c >= 112 ? t.crit : c >= 75 ? t.warn : c >= 50 ? '#b9a06a' : t.cold);
+            cv.card(rx, y0, rw, hh, 6, [[0, withAlpha(heat(d.coolant), 0.9)], [1, withAlpha(heat(G.isNum(x.radOut) ? x.radOut : d.coolant), 0.9)]]);
+            for (let i = 1; i < 9; i++) cv.fillRect(rx, y0 + hh * i / 9, rw, 2, withAlpha(t.bg, 0.55));
+            cv.text('Radiator', rx + rw + 16, y0 + 24, 22, t.dim, { font: 'bold', spacing: 0.3 });
+            cv.text('in ' + deg(d.coolant), rx + rw + 16, y0 + 54, 26, t.text, { font: 'bold' });
+            cv.text('out ' + deg(x.radOut), rx + rw + 16, y0 + hh - 6, 26, G.isNum(x.radOut) ? t.text : t.dim, { font: 'bold' });
+            // the fan: turns as fast as it is asked to
+            const fx = 790, fy = y0 + hh / 2, fr = Math.min(62, hh / 2), turn = fanOn ? (mono() / 1000) * (0.4 + x.fan / 100 * 3.2) * 360 : 20;
+            cv.arc(fx, fy, fr - 4, fr, 0, 360, fanOn ? GO : withAlpha(t.dim, 0.7));
+            for (let i = 0; i < 7; i++) { const a = turn + i * 360 / 7; cv.arc(fx, fy, 12, fr - 9, a, a + 26, withAlpha(fanOn ? GO : t.dim, fanOn ? 0.75 : 0.45)); }
+            cv.circle(fx, fy, 11, fanOn ? GO : t.dim);
+            const fanTxt = !G.isNum(x.fan) ? 'Fan --' : fanOn ? 'Fan ' + Math.round(x.fan) + ' %' : 'Fan off';
+            cv.text(fanTxt, fx, y0 + hh + 34, 26, fanOn ? GO : G.isNum(x.fan) ? t.text : t.dim, { align: 'center', font: 'bold' });
+            const fan2 = [G.isNum(x.fanRpm) && fanOn && Math.round(x.fanRpm) + ' rpm', G.isNum(x.fanAmp) && fanOn && Math.round(x.fanAmp) + ' A'].filter(Boolean).join('  ');
+            if (fan2) cv.text(fan2, fx - fr - 18, y0 + hh + 34, 20, t.dim, { align: 'right' });
+            if (G.isNum(x.flap)) cv.text('flaps at ' + Math.round(x.flap) + '\u00B0' + (G.isNum(x.flapSet) && Math.abs(x.flapSet - x.flap) >= 2 ? ', moving to ' + Math.round(x.flapSet) + '\u00B0' : ''), 48, y0 + hh + 34, 20, t.dim);
+
+            // how hard it is working: flaps and fan together
+            G.segBar(cv, t, 24, G.TOP + 242 + half, 880, 225 - half, {
+                label: 'Cooling effort (flaps + fan)', value: eff, unit: '%', decimals: 0, min: 0, max: 100, step: 10, scale: { every: 20 }, color: GO,
+                zones: [{ from: 70, to: 90, color: 'warn' }, { from: 90, to: 100, color: 'crit' }],
+            });
+
+            const sp = G.panel(cv, t, 928, 44, 648, 468, null);
+            const set = G.isNum(x.coolSet) ? x.coolSet : null, known = G.isNum(d.coolant);
+            const runOn = !run && ((G.isNum(x.pump) && x.pump > 5) || fanOn);
+            let st, col;
+            if (!known) { st = 'Waiting for the car'; col = t.dim; }
+            else if (!run) { st = runOn ? 'Engine off - still cooling' : 'Engine off'; col = runOn ? GO : t.dim; }
+            else if (d.coolant >= 112) { st = 'Running hot'; col = t.crit; }
+            else if (d.coolant < (set !== null ? set - 10 : 75) && !(eff > 5)) { st = 'Keeping the heat in'; col = t.cold; }
+            else if (eff >= 70) { st = 'Working hard'; col = t.warn; }
+            else if (eff > 5) { st = 'Cooling'; col = GO; }
+            else { st = 'Holding temperature'; col = t.text; }
+            cv.roundRect(952, 62, 600, 54, 10, withAlpha(col, 0.22));
+            cv.text(st, 1252, 100, st.length > 18 ? 26 : 32, col, { align: 'center', font: 'bold', spacing: 0.3 });
+
+            const row = (y, label, value, c) => {
+                cv.text(label, 952, y, 22, t.dim, { font: 'bold', spacing: 0.3 });
+                cv.text(value, 1552, y + 1, 28, c || t.text, { align: 'right', font: 'bold' });
+            };
+            row(156, 'Coolant' + (set !== null ? ' / the DME\'s target' : ''), deg(d.coolant) + (set !== null ? ' / ' + deg(set) : ''), known && d.coolant >= 112 ? t.crit : null);
+            const drop = known && G.isNum(x.radOut) ? d.coolant - x.radOut : null;
+            row(192, 'Radiator takes out', drop === null ? '--' : Math.round(F() ? drop * 9 / 5 : drop) + tU(), drop !== null && drop > 3 ? GO : null);
+            const shaft = G.isNum(d.torque) && G.isNum(d.rpm) ? d.torque * d.rpm / 9549 : null;
+            row(228, 'Heat into coolant + oil (estimate)', run && !d.demo ? kw(Cooling.load(turbo.fuelKw, shaft)) : '-- kW', t.warn);
+            const vName = G.isNum(x.valve) ? 'Heat management valve' : G.isNum(x.kft) ? 'Map thermostat heater' : 'Thermostat';
+            const note = (y, label, s) => { if (s) cv.text(s, 952 + cv.textWidth(label, 22, { font: 'bold', spacing: 0.3 }) + 14, y, 20, t.dim); };
+            row(264, vName, G.isNum(x.valve) ? pct(x.valve) : pct(x.kft));
+            note(264, vName, G.isNum(x.valve) && G.isNum(x.valveSet) && Math.abs(x.valveSet - x.valve) >= 2 && 'moving to ' + Math.round(x.valveSet) + ' %');
+            // the two electric pumps: each turns as fast as it is driven, with its own temperature and current
+            pumpTile(cv, t, 952, 282, 'Turbo pump', pump.fault ? 'FAULT' : null, x.pump, x.pumpTemp, x.pumpAmp, x.afterRun, run);
+            pumpTile(cv, t, 1258, 282, 'Intercooler pump', null, x.icPump, x.icTemp, x.icAmp, x.icAfter, run);
+            const airT = [G.isNum(x.intake) && 'intake air ' + deg(x.intake), G.isNum(x.charge) && 'charge air ' + deg(x.charge), G.isNum(d.ambient) && 'outside ' + deg(d.ambient)].filter(Boolean).join('   ');
+            if (airT) cv.text(airT, 952, 392, 20, t.dim);
+
+            // trend: coolant and what leaves the radiator, last minutes
+            const gx = 952, gy = 424, gw = 600, gh = 66 + sp.h - 468;
+            const now0 = chist.length ? chist[chist.length - 1][0] : mono();
+            const span = G.clamp(chist.length ? now0 - chist[0][0] : 0, 300000, 1200000);
+            const X = (ts) => gx + gw - ((now0 - ts) / span) * gw, Y = (c) => gy + gh - G.clamp((c - 20) / 110, 0, 1) * gh;
+            cv.fillRect(gx + 300, gy - 12, 22, 4, t.oil || t.accent); cv.text('Coolant', gx + 330, gy - 3, 20, t.dim, { font: 'bold' });
+            cv.fillRect(gx + 450, gy - 12, 22, 4, t.cold); cv.text('Rad. out', gx + 480, gy - 3, 20, t.dim, { font: 'bold' });
+            [[1, t.oil || t.accent], [2, t.cold]].forEach(([i, c]) => {
+                const pts = chist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx);
                 if (pts.length > 1) cv.polyline(pts, 3, c);
             });
             cv.fillRect(gx, gy + gh, gw, 1, withAlpha(t.tick, 0.5));

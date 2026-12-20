@@ -256,9 +256,28 @@ const checks = [
         drive({ rpm: 0, torque: 0, oil: 100, coolant: 95, speed: 0, ambient: 20 }, 2);
         assert((await render()).some((x) => /Engine off/.test(x)));
     }],
+    ['the Cooling page: dashes with no DME, then the flaps, fan, radiator and pumps as the DME says them', async () => {
+        await start();
+        drive(GENTLE, 60);
+        await tab(2);
+        let t = await render();
+        ['Upper flap', 'Lower flap', 'Radiator', 'Fan --', 'Radiator takes out', 'Turbo pump', 'Intercooler pump', 'Thermostat'].forEach((x) => assert(has(t, x), x + ': ' + t.join(' | ')));
+        assert(t.some((x) => / kW$/.test(x)), 'no heat estimate');
+        await withDme(async () => {
+            await start();
+            dmeFake.x = { flap: 45, flapSet: 90, fan: 100, fanRpm: 1800, fanAmp: 20, radOut: 70, coolSet: 100, valve: 80, valveSet: 80, pump: 50, pumpTemp: 88, pumpAmp: 3.4, afterRun: 120, icPump: 0, icTemp: 41, intake: 30 };
+            drive(HOT, 30);
+            await tab(2);
+            t = await render();
+            ['50 % open', 'Fan 100 %', '1800 rpm  20 A', 'out 70°C', '100°C / 100°C', 'Heat management valve', '80 %', 'flaps at 45°, moving to 90°', 'will run on ~2 min', 'Working hard', '88°C  3.4 A', '41°C'].forEach((x) => assert(has(t, x), x + ': ' + t.join(' | ')));
+            assert(has(t, '30°C'), 'the radiator takes out 30: ' + t.join(' | '));
+            drive({ rpm: 0, torque: 0, oil: 100, coolant: 95, speed: 0, ambient: 20 }, 3);
+            assert(has(await render(), 'Engine off - still cooling'));
+        });
+    }],
     ['the Cluster page draws with no renderer, no log and no tool', async () => {
         await start();
-        await tab(5);
+        await tab(6);
         const t = await render();
         assert(has(t, 'Oil icon') && has(t, 'Slot Lab'), t.join(' | '));
         assert(t.some((x) => /cluster-render not answering/.test(x)));
@@ -267,12 +286,14 @@ const checks = [
     ['every page draws in Fahrenheit too', async () => {
         await start({ tempUnit: 'f' });
         drive(HARD, 300);
-        for (let i = 0; i < 6; i++) { await tab(i); await render(); }
+        for (let i = 0; i < 7; i++) { await tab(i); await render(); }
     }],
-    ['Next page goes round all six tabs, and Next is the next slot on the Cluster tab only', async () => {
+    ['Next page goes round all seven tabs, and Next is the next slot on the Cluster tab only', async () => {
         await start();
         await clicks.BTN_PAGE();
         assert(has(await render(), 'Being rejected'), 'Turbo');
+        await clicks.BTN_PAGE();
+        assert(has(await render(), 'Radiator takes out'), 'Cooling');
         for (let i = 0; i < 4; i++) await clicks.BTN_PAGE();
         assert(has(await render(), 'Oil icon'), 'Cluster');
         await clicks.BTN_NEXT();
@@ -326,7 +347,7 @@ const checks = [
     ['Test icon shows it whatever the oil, for its 7 s, and needs no setting', async () => {
         await start({ clusterBadge: false });
         drive(IDLE, 1);
-        await tab(5);
+        await tab(6);
         await render();
         assert.strictEqual(badges.length, 0);
         await clicks.BTN_TEST();
@@ -343,7 +364,7 @@ const checks = [
             + 'target hud: slot 0x323 scene 0x1000400 800x480: shown (us); verified\n';
         await start({ clusterBadge: true });
         drive(IDLE, 1);
-        await tab(5);
+        await tab(6);
         await render(); mono += 3000; await render();
         const t = await render();
         assert(t.some((x) => /the hud target has its scene id \(shown/.test(x)), 'not named: ' + t.join(' | '));
@@ -355,7 +376,7 @@ const checks = [
     ['Test icon ends on time with the engine off, when the car sends no samples', async () => {
         await start({ clusterBadge: false });
         drive(IDLE, 1);
-        await tab(5);
+        await tab(6);
         await clicks.BTN_TEST();
         await render();
         assert.strictEqual(badges[0].state, 'cold', 'the icon should be up without a new sample');
@@ -388,7 +409,7 @@ const checks = [
         gearC = null;
         const at = Date.UTC(2026, 10, 26, 7, 5);
         await start({ drives: [{ at, ms: 25 * 60000, ch: { oil: { min: 18, max: 104 }, coolant: { min: 20, max: 92 }, gearbox: { min: 15, max: 131 } } }] });
-        await tab(4);
+        await tab(5);
         let t = await render();
         assert(t.indexOf('Gearbox oil') >= 0 && t.indexOf('18 - 104°C') >= 0 && t.indexOf('20 - 92°C') >= 0 && t.indexOf('15 - 131°C') >= 0, 'Drive view: lowest - highest: ' + t.join(' | '));
         assert(t.indexOf('Recorded before Warm-Up 1.12: temperatures only') >= 0, 'a drive recorded before the summaries says so: ' + t.join(' | '));
@@ -399,7 +420,7 @@ const checks = [
         await tab(0);
         assert((await render()).indexOf('Gearbox oil') < 0, 'back on the Warm-up tab');
         await start();
-        await tab(4);
+        await tab(5);
         assert((await render()).indexOf('Recorded from the next engine start') >= 0, 'none yet: says from when');
     }],
     ['Drives tab (#251): a drive summed up, compared, and before / after a marked change', async () => {
@@ -410,7 +431,7 @@ const checks = [
         const list = [];
         for (let i = 0; i < 12; i++) list.unshift(drv(i, i < 6 ? 150 + (i % 2) : 165 + (i % 2), i < 6 ? 104 + (i % 2) : 98 + (i % 2)));
         await start({ drives: list, drivesMarks: [{ at: base + 5.5 * 24 * H, label: 'Service', odo: 50000 }] });
-        await tab(4);
+        await tab(5);
         let t = await render();
         assert(t.indexOf('Distance') >= 0 && t.indexOf('Most power') >= 0 && t.indexOf('Hard brakes') >= 0, 'Drive view: the six tiles: ' + t.join(' | '));
         assert(t.some((x) => /^green line: average while moving, 6[01] km\/h$/.test(x)), 'the average on the speed chart');
@@ -431,7 +452,7 @@ const checks = [
         // (issue #273: BTN_PREV is a page-turning id the kit leaves off its own bar in the full-screen layout)
         const pager = /const PAGER = (\[[^\]]*\])/.exec(fs.readFileSync(path.join(__dirname, '..', 'runtime', 'display.js'), 'utf8'));
         const ids = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'apps', 'warmup', 'app.json'), 'utf8')).screens[0].buttons.map((b) => b[0]);
-        // (here Next page is one on purpose: six tabs, and the bar needs a way round them where the HMI draws it)
+        // (here Next page is one on purpose: seven tabs, and the bar needs a way round them where the HMI draws it)
         assert(pager && ids.every((id) => id === 'BTN_PAGE' || JSON.parse(pager[1].replace(/'/g, '"')).indexOf(id) < 0), 'no Warm-Up button but Next page is one the kit drops as a pager: ' + ids);
         S.compareWith = 'prev';
         await clicks.BTN_VIEW();
@@ -485,7 +506,7 @@ const checks = [
         gearC = null;
         await start();
         drive({ rpm: 1500, torque: 50, oil: 45, coolant: 70, speed: 40 }, 5);
-        await tab(2);
+        await tab(3);
         let t = await render();
         assert(t.indexOf('Not yet') >= 0 && t.some((x) => /^The engine oil and coolant are still cold/.test(x)), 'cold: NOT YET and why: ' + t.join(' | '));
         // six cards (their titles are drawn as panel headers): the two temperatures, and four the stub car does not send
@@ -549,6 +570,6 @@ const checks = [
         try { await fn(); } catch (e) { failed.push(name); console.error('FAIL ' + name + ': ' + e.message); }
     }
     if (failed.length) process.exit(1);
-    console.log('Warm-Up checks passed (' + checks.length + ': the heat model\'s cool-down, the pump and the clock after a stop, clock jumps, all six tabs, gearbox oil, drives, Ready?, the widget, the cluster icon).');
+    console.log('Warm-Up checks passed (' + checks.length + ': the heat model\'s cool-down, the pump and the clock after a stop, clock jumps, all seven tabs, gearbox oil, drives, Ready?, the widget, the cluster icon).');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

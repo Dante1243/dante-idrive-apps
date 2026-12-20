@@ -137,6 +137,32 @@ const checks = [
         dme.tick(true, t - POLL_MS + RETRY_MS); await tick(); await tick();
         assert.strictEqual(rd.asked.length, n + 2);
     }],
+    ['a link that skips the DME after five silent requests is woken each round, so the reader gets going again', async () => {
+        // the link as kit/readonly-diag.js is: silent after 5 misses in a row, answering nothing until woken
+        const link = { n: 0, woke: 0, silent() { return this.n >= 5; }, wake() { this.n = 0; this.woke++; } };
+        let up = false;
+        const rd = { value: (name) => { if (link.silent()) return Promise.resolve(null); if (!up) { link.n++; return Promise.resolve(null); } link.n = 0; return Promise.resolve(name === 'cat' ? 640 : name === 'after' ? 520 : 10); } };
+        const dme = new DmeExhaust({ reader: rd, link });
+        let t = 0;
+        for (let i = 0; i < 8; i++) { dme.tick(true, t); await tick(); await tick(); t += POLL_MS; }
+        assert.strictEqual(dme.state, 'no answer');
+        up = true;                                   // the DME is awake now
+        t += RETRY_MS; dme.tick(true, t); await tick(); await tick(); await tick();
+        assert(link.woke >= 1, 'never woken');
+        assert.strictEqual(dme.state, 'reading');
+        assert.strictEqual(dme.fresh(t).cat, 640);
+    }],
+    ['a value that got no reply at all is tried again within a minute; only a refusal leaves it for ten', async () => {
+        const raws = {};
+        const rd = { raws, value: (name, list) => { if (name === 'cat') return Promise.resolve(640); if (name === 'after') return Promise.resolve(520); raws[18 + ':' + list[0].did] = { why: name === 'fan' ? 'NRC 31' : 'no reply' }; return Promise.resolve(null); } };
+        const dme = new DmeExhaust({ reader: rd });
+        let t = 0;
+        for (let i = 0; i < 80; i++) { dme.tick(true, t); await tick(); await tick(); t += POLL_MS; }
+        const a = dme.answers();
+        assert.strictEqual(a.fan, 'n', 'refused: this car does not have it');
+        assert.strictEqual(a.flap, '?', 'silence is not a no');
+        assert(dme.x.flap.next - t < 61000, 'asked again within a minute');
+    }],
 ];
 
 (async () => {
