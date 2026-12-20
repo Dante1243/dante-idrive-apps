@@ -74,6 +74,7 @@ class Tank {
             const { ReadOnlyDiag } = require('./kit/readonly-diag');
             const { DidReader } = require('./kit/dids');
             const link = new ReadOnlyDiag(this.signals, this.log);
+            this.link = link;
             this._init = link.init().catch(() => {});
             this.reader = new DidReader(link, { ecu: DME });
         } catch (e) {
@@ -93,6 +94,8 @@ class Tank {
     async ask(now) {
         const rd = this._reader();
         if (this._init) { await this._init; this._init = null; }
+        // (the link skips a unit that was silent five times in a row, as a DME is with the ignition off: ask again)
+        try { if (this.link && this.link.silent(DME)) this.link.wake(DME); } catch (e) { /* never */ }
         const w = await rd.value('whole', WHOLE);
         if (w !== null) { this.dme = { v: w, src: 'dme1', at: now }; this.misses = 0; return; }
         this.misses++;
