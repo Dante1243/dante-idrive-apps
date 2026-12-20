@@ -37,14 +37,21 @@ bar shows the DME's catalyst figure beside it when there is one.
 
 How much air reaches the turbo and downpipe depends on the active grille flaps and the speed, and
 the model does not know the flaps: it has one air term, fitted to one reading (below), that works
-out to a film of about 105 W/m2K at 80 km/h and 140 at 110. That is several times what air moving
-at a few m/s past a shielded housing gives (15-30 W/m2K), so it is the least trustworthy constant
-here, and it decides a lot: with it a 110 km/h cruise holds the housing near 380 C, without it
-near 520-560 C. It will be refitted from the car's own data, not guessed again.
+out to a film of about 105 W/m2K at 80 km/h and 140 at 110. That is several times what one would expect of air moving at a few m/s past a shielded housing
+(15-30 W/m2K: this writer's own estimate from flat-plate figures, not a measurement), so it is the
+least trustworthy constant here, and it decides a lot: with it a 110 km/h cruise holds the housing
+near 380 C, without it near 520-560 C. Against that stands the one measurement there is: the
+owner's infrared reading (below) was on the bare turbine scroll, and the present air term is what
+brings the model near it. So neither is thrown out. It will be refitted, not guessed again, and
+what settles it is housing temperatures: nothing on the car measures the housing, so that means
+more infrared readings after known drives, held against the model's own housing figure at and
+after the stop, which the turbo report (below) gives. The DME's readings settle the rest: where
+the flaps stand at what speed, the flow, the pump.
 
 For that, `dme_exhaust.js` also asks the DME, two values a second in turn (identifiers from the
 DME8FF_R description; which of them a car answers shows in the log as `DME <name> (<id>): answers`
-or `no answer`):
+, `no answer`, or `answers, but <value> is outside <range>` for a value that came but is not believable;
+a value that has answered once is never given up on):
 
 | Value | Asked as |
 |---|---|
@@ -62,9 +69,14 @@ angle and the fan under *Being rejected* and the pump beside the trend's legend 
 line, and once the engine is off with the pump running it says *Pump on* in place of the idle
 seconds. Switched off after a gentle drive, the Warm-up tab and the widget say *Turbo pump running
 on* while it runs. For three minutes after the engine stops it keeps asking about the pump and fan
-only, to see the after-run happen. None of it changes the maths yet, with one exception: the pump,
-below; and a pump that is reported running with the engine off is counted in the soak whatever the
-setting says.
+only, every 2 s, to see the after-run happen; while the pump is reported running it goes on asking,
+to eleven minutes at most. None of it changes the maths yet, with one exception: the pump, below.
+
+Parked with the engine off the car sends next to no data, and the app used to act only when data
+came: the model, the DME reader and these lines then stood still for as long as nothing moved.
+Since 1.13.2 a one-second clock carries on with the car's last data whenever a second passes with
+none, so the minutes after a stop are followed as they happen. (Time is counted on the head unit's
+steady clock, a second a step at most.)
 
 ## What it tracks
 
@@ -185,14 +197,25 @@ if you stopped now, looking ahead with the model.
 
 - The limit is the setting **Cool down until bearing soak is under** (default 180 C). It is a
   judgement, not a published figure: I found no hard coking temperature, only that [H] reached 220 C.
-- By default it takes no credit for BMW's electric turbo coolant pump, which [H] suggests cuts the
-  soak to about 10 C. That is the safe side: it still holds if the pump has failed, which they do.
-  The setting **Electric turbo coolant pump after a stop** set to *Count on it* lets the pump cool
-  the bearing in the look-ahead (`bPump`, 30 W/K: [H]'s 10 C) for as long as the DME says it will
-  run it (59DB, when the car answers that), else for 4 minutes (`pumpRun`, an assumption); a pump
-  the DME reports faulty is not counted. After five minutes flat out the bearing then peaks 10 C
-  up with the pump running throughout, about 20 C if it stops after 4 minutes (it rises again
-  once the pump stops), against 64 C with no pump. The turbine wheel rule is not changed by it.
+- BMW's electric turbo coolant pump runs on after the stop, and the default takes no credit for it:
+  the figure is the worst case, which still holds if the pump has failed. The pump does not make a
+  cool-down unnecessary anyway. The oil stops with the engine, pump or no pump, and the oil carries
+  much of the bearing's heat while it runs; what sits in the bearing then is still oil beside a hot
+  shaft, and the small electric pump moves less coolant than the engine's. So where the pump is
+  counted (the setting **Electric turbo coolant pump after a stop** on *Count on it*, or the engine
+  off with the DME reporting the pump running) it is worth about a third of the running cooling
+  (`bPump`, 16 W/K, an estimate; [H]'s 10 C rise would need 30). It is counted for as long as the
+  DME says it will run it (59DB, when the car answers that; 10 minutes at most, and not at all
+  where it reads 0), else for 4 minutes (`pumpRun`, an assumption). Once stopped, only what the
+  DME says after the stop counts, a reading from before it says nothing: a pump seen running is
+  counted for the rest of that time and never under half a minute more; a pump seen stopped, or
+  reported faulty, is counted for nothing, whatever the setting; and where the car says nothing
+  the setting decides, in the model as it runs and in its look-ahead alike, so the figure shown
+  while driving is the one the model then follows. After five minutes flat out the
+  bearing then peaks about 35 C up, against 64 C with no pump: a lower figure, and still a
+  cool-down. The idle it asks for hardly changes (60 s against 75 s), because the turbine wheel
+  decides that; what the pump changes is how early the screen says a cool-down is due while you
+  are still driving. The turbine wheel rule is not changed by it.
 - The time shown is how long until that peak is under the limit, at idle and at what you are doing now.
 
 After six hard minutes that is about 90 s idling, and 135 s at a 110 km/h cruise.
@@ -201,6 +224,9 @@ After six hard minutes that is about 90 s idling, and 135 s at a 110 km/h cruise
 
 - It starts from coolant temperature, so after a stop short enough to leave the turbo hot but long
   enough for the head unit to sleep, it reads low for a few minutes.
+- If the head unit only pauses the app over a stop and does not restart it, the model wakes where
+  it left off and reads high until a few minutes of driving bring it back. The DME's own figure for
+  how long the engine stood (5823) would settle both; it is recorded, not yet used.
 - Torque is what the DME reports. A tune that makes more power than the DME believes reads low;
   the catalyst correction above takes up some of that, since the gas really is hotter.
 - It does not know about catalyst heating after a cold start, or anything else that changes the
@@ -224,10 +250,31 @@ constants are all in `K` at the top of `turbo_thermal.js`. The glow is a second 
 eye at night: the page should say GLOWING when you can see it, and stop when you can't. The hot
 spot's constants (`skin*`) rest on one measured point and the glow, so they are the least certain here.
 
+## The turbo report
+
+`turbo_report.js` adds up what the DME's readings said while driving and gives it back as a dozen
+lines of text: which readings the car answers (`y`, `n`, `odd` for answers out of range), the flap
+angle by road speed (average, most, share open), which flap state number goes with which angle, the
+coolant temperature the flaps are shut and open at, the measured exhaust flow against the model's
+per flow band, lambda, how much the pump runs, the fan idling, moving and with the engine off, and
+for the last stop what after-run the DME planned, how long the pump was then seen running, what the
+plan read 10, 60 and 120 s later, and the model's own housing, bearing and wheel at the stop with
+the housing again 1, 2 and 5 minutes on: the figures to hold an infrared reading against.
+
+A DME reading is several seconds old by the time its turn comes round again. So each is counted
+once, when it arrives, against the speed and flow of that moment, and the flow and lambda only
+while the flow is steady: a reading from before a pull is never counted against the pull. The
+numbers after each figure are readings counted, not seconds. A stop under 30 s (the auto
+start-stop) is not counted as a stop and does not begin a new drive. **Settings > Turbo report as QR** shows it as one or
+two QR codes a phone camera reads as plain text, so it can be sent without SSH. It is kept in
+`turbo_report.json` in the app's data folder and starts again with each new version of the app. The
+owner's infrared reading above was taken on the bare turbine scroll, on a stock exhaust.
+
 ## Settings
 
 - **Turbo cool-down advice** (`cooldown`): on or off.
 - **Cool down until bearing soak is under** (`soakLimit`): see above.
-- **Electric turbo coolant pump after a stop** (`turboPump`): *Don't count on it (worst case)* or *Count on it*.
+- **Electric turbo coolant pump after a stop** (`turboPump`): *Don't count on it (worst case)* (default) or *Count on it*.
+- **Turbo report as QR** (a row in Settings, below).
 - **Engine size** (`engineL`): 2.0 L for the B48. Scales the flows and the metal.
 - **Ambient (if no outside-temp sensor)** (`ambientC`).

@@ -6,7 +6,7 @@
 
 const assert = require('assert');
 const path = require('path');
-const { DmeExhaust, CAT, AFTER, EXTRA, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS } = require(path.join(__dirname, '..', '..', 'apps', 'warmup', 'dme_exhaust.js'));
+const { DmeExhaust, CAT, AFTER, EXTRA, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS, AFTER_OFF_MAX_MS, AFTER_POLL_MS } = require(path.join(__dirname, '..', '..', 'apps', 'warmup', 'dme_exhaust.js'));
 const { check } = require(path.join(__dirname, '..', 'runtime', 'readonly-diag.js'));
 
 const tick = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
@@ -63,18 +63,68 @@ const checks = [
         assert(others.length > 0 && others.every((n) => ['flap', 'afterRun', 'pump'].indexOf(n) >= 0), 'still asking for values the car does not have: ' + rd.asked);
         assert.strictEqual(dme.extra(t + EXTRA_FRESH_MS + POLL_MS).flap, null, 'old values are not shown as current');
     }],
-    ['after the engine stops it watches the pump and fan for three minutes, then is silent', async () => {
-        const rd = fake({ cat: 640, pump: 60, afterRun: 150 }), dme = new DmeExhaust({ reader: rd });
+    ['after the engine stops it watches the pump and fan every 2 s for three minutes, then is silent', async () => {
+        const vals = { cat: 640, pump: 0, afterRun: 150 }, rd = fake(vals), dme = new DmeExhaust({ reader: rd });
         dme.tick(true, 0); await tick();
         rd.asked.length = 0;
-        dme.tick(false, 1000); await tick(); dme.tick(false, 2000); await tick();
+        dme.tick(false, 1000); await tick(); dme.tick(false, 2000); await tick(); dme.tick(false, 3000); await tick(); dme.tick(false, 5000); await tick();
         assert.strictEqual(dme.state, 'after-run');
         assert(rd.asked.length > 0 && rd.asked.every((n) => AFTER_OFF.indexOf(n) >= 0), 'asked for more than the pump and fan with the engine off: ' + rd.asked);
-        assert.strictEqual(dme.extra(2000).pump, 60);
+        assert.strictEqual(rd.asked.length, 2 * EXTRA_PER_ASK, 'asks every ' + AFTER_POLL_MS + ' ms once stopped: ' + rd.asked);
+        assert.strictEqual(dme.extra(5000).pump, 0);
         rd.asked.length = 0;
         dme.tick(false, AFTER_OFF_MS + 1); await tick();
-        assert.strictEqual(rd.asked.length, 0, 'still asking after three minutes');
+        assert.strictEqual(rd.asked.length, 0, 'still asking after three minutes with the pump off');
         assert.strictEqual(dme.state, 'off');
+    }],
+    ['while the pump is seen running on it keeps watching, to eleven minutes at most, and stops once the pump does', async () => {
+        const run = async (pumpOffAt) => {
+            const vals = { cat: 640, pump: 60 }, rd = fake(vals), dme = new DmeExhaust({ reader: rd });
+            dme.tick(true, 0); await tick();
+            let last = 0;
+            for (let t = 1000; t <= AFTER_OFF_MAX_MS + 60000; t += 1000) {
+                if (t >= pumpOffAt) vals.pump = 0;
+                const n = rd.asked.length;
+                dme.tick(false, t); await tick();
+                if (rd.asked.length > n) last = t;
+            }
+            return { last, state: dme.state };
+        };
+        const whole = await run(Infinity);
+        assert(whole.last > AFTER_OFF_MAX_MS - 2 * AFTER_POLL_MS && whole.last <= AFTER_OFF_MAX_MS, 'a pump that never stops: last asked at ' + whole.last);
+        assert.strictEqual(whole.state, 'off');
+        const five = await run(300000);
+        assert(five.last >= 300000 && five.last < 300000 + 10000, 'a pump that stops after five minutes: last asked at ' + five.last);
+        // a reading from before the stop does not count as "seen running": only what is read after it
+        const vals = { cat: 640, pump: 60 }, rd = fake(vals), dme = new DmeExhaust({ reader: rd });
+        for (let t = 0; t < 8000; t += 1000) { dme.tick(true, t); await tick(); }
+        assert.strictEqual(dme.extra(8000).pump, 60);
+        delete vals.pump;                                   // (stopped, the car says nothing more about it)
+        let t = 8000;
+        for (; t <= AFTER_OFF_MS + 12000; t += 1000) { dme.tick(false, t); await tick(); }
+        assert.strictEqual(dme.state, 'off', 'the watch ran on for a pump only seen before the stop');
+    }],
+    ['a value that has answered is never dropped; one out of range is odd, not missing', async () => {
+        const vals = { cat: 640, pump: 60, afterRun: 65535, lambda: 15.99, pumpFault: 4 }, rd = fake(vals), dme = new DmeExhaust({ reader: rd });
+        const rounds = Math.ceil(NAMES.length / EXTRA_PER_ASK);
+        let t = 0;
+        for (let i = 0; i < rounds; i++) { dme.tick(true, t); await tick(); t += POLL_MS; }
+        assert.strictEqual(dme.extra(t).lambda, 15.99, 'lambda at fuel cut-off is a real reading');
+        assert.strictEqual(dme.extra(t).pumpFault, 4, 'a status number is taken as it comes');
+        assert.strictEqual(dme.extra(t).afterRun, null, 'a time of 65535 s is not used');
+        const ans = dme.answers();
+        assert.strictEqual(ans.afterRun, 'odd'); assert.strictEqual(ans.pump, 'y'); assert.strictEqual(ans.lambda, 'y');
+        assert.strictEqual(dme.times().pump !== null && dme.times().afterRun === null, true);
+        // the DME goes quiet for a while (asleep after the stop), then answers again
+        delete vals.pump; delete vals.afterRun;
+        for (let i = 0; i < 3 * rounds; i++) { dme.tick(true, t); await tick(); t += POLL_MS; }
+        assert.strictEqual(dme.answers().air, 'n');
+        vals.pump = 40;
+        rd.asked.length = 0;
+        for (let i = 0; i < rounds; i++) { dme.tick(true, t); await tick(); t += POLL_MS; }
+        assert(rd.asked.indexOf('pump') >= 0 && rd.asked.indexOf('afterRun') >= 0, 'values that had answered lost their turn: ' + rd.asked);
+        assert(rd.asked.indexOf('air') < 0, 'a value the car never had is still asked: ' + rd.asked);
+        assert.strictEqual(dme.extra(t).pump, 40);
     }],
     ['a DME that never answers is asked only every 30 s', async () => {
         const rd = fake({}), dme = new DmeExhaust({ reader: rd });

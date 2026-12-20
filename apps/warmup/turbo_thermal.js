@@ -129,7 +129,11 @@ const K = {
     bFromH: 2.4,            // W/K from the turbine housing, by conduction
     bWater: 45,             // W/K to coolant and oil while they flow
     bStill: 9,              // W/K once they stop (thermosiphon and the block)
-    bPump: 30,              // W/K with the electric coolant pump running on after the stop: [H]'s ~10 C rise
+    bPump: 16,              // W/K with the electric coolant pump running on after the stop. The oil has stopped
+                            // whatever the pump does, and the oil carries much of the bearing's heat while the
+                            // engine runs; the small electric pump also moves less coolant than the engine's. So
+                            // about a third of the running figure, an estimate. ([H]'s ~10 C rise would need 30,
+                            // which credits the pump with two thirds of what coolant and oil do together.)
     pumpRun: 240,           // s the pump is taken to run on where the DME does not say: an assumption, the
                             // peak without it comes 2-4 minutes after the stop
     waterShare: 0.7,        // the sink is mostly coolant, some oil

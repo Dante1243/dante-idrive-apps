@@ -93,6 +93,26 @@ const IDLE = { rpm: 750, torque: 20, oil: 100, coolant: 95, speed: 0, ambient: 2
 const COLD = { rpm: 750, torque: 20, oil: 40, coolant: 40, speed: 0, ambient: 20 };
 const HOT = { rpm: 3000, torque: 150, oil: 115, coolant: 100, speed: 100, ambient: 20 };
 const has = (t, s) => t.indexOf(s) >= 0;
+// The DME's other readings (dme_exhaust.js: the pump, the flaps ...), said by hand: says({ pump: 60 }) is a
+// reading taken now. Only inside withDme(); every other check runs the real reader, which has no car to ask.
+let dmeFake = null;
+class FakeDme {
+    constructor() { this.state = 'reading'; }
+    tick() {}
+    fresh() { return { cat: null, after: null }; }
+    extra() { return Object.assign({}, dmeFake.x); }
+    times() { return Object.assign({ pump: null }, dmeFake.at); }
+    answers() { return {}; }
+}
+async function withDme(fn) {
+    stubs['./dme_exhaust'] = { DmeExhaust: FakeDme }; dmeFake = { x: {}, at: {} };
+    try { await fn(); } finally { delete stubs['./dme_exhaust']; dmeFake = null; }
+}
+const says = (x) => { Object.assign(dmeFake.x, x); Object.keys(x).forEach((k) => { dmeFake.at[k] = mono; }); };
+/** n seconds in which the car sends nothing (parked, engine off): only frames, a second apart */
+async function quietFor(n, each) { for (let i = 0; i < n; i++) { mono += 1000; wall += 1000; if (each) each(i); await render(); } }
+const STOPPED = Object.assign({}, HARD, { rpm: 0, torque: 0, speed: 0 });
+const after = (t, label) => { const i = t.indexOf(label); return i < 0 ? null : parseFloat(t[i + 1]); };
 const checks = [
     ['a long hard run asks for a cool-down, and the bearing soak says why', async () => {
         await start();
@@ -108,6 +128,88 @@ const checks = [
         drive(HARD, 10);
         assert(!has(await render(), 'Turbo cool-down'));
     }],
+    ['counting on the electric pump is a choice, and a hard run still asks for a cool-down with it', async () => {
+        // the pump runs on, but the oil has stopped: a cool-down is still due, and is said while still driving
+        const soakAfter = async (saved) => {
+            await start(saved);
+            drive(HARD, 300);
+            const t = await render(), m = t.map((x) => /bearing soaks to (\d+)/.exec(x)).find(Boolean);
+            assert(has(t, 'Turbo cool-down'), JSON.stringify(saved) + ' after 5 hard minutes, still at 130 km/h: ' + t.join(' | '));
+            return m ? Number(m[1]) : null;
+        };
+        const worst = await soakAfter(), counted = await soakAfter({ turboPump: 'count' });
+        assert(worst !== null && counted !== null && counted < worst - 10, 'the pump should lower the soak figure: ' + counted + ' against ' + worst);
+        drive(Object.assign({}, IDLE, { oil: 118, coolant: 103 }), 3);
+        assert(has(await render(), 'Turbo cool-down'), 'stopped straight after 5 hard minutes');
+        drive(Object.assign({}, IDLE, { oil: 118, coolant: 103 }), 150);
+        assert(!has(await render(), 'Turbo cool-down'), 'idling should clear it');
+    }],
+    ['parked with the engine off the car sends nothing: a clock carries the model and the pump\'s state on', async () => withDme(async () => {
+        await start();
+        drive(HARD, 300);
+        says({ pump: 60, afterRun: 200 });                 // read while still running
+        drive(STOPPED, 1);                                 // the stop; then the car goes quiet
+        let t = await render();
+        assert(has(t, 'Switched off') && !has(t, 'Pump on') && !t.some((x) => /running on/.test(x)), 'a reading from before the stop was taken for the pump running on: ' + t.join(' | '));
+        await quietFor(5, () => says({ pump: 60 }));
+        t = await render();
+        assert(has(t, 'Pump on') && has(t, 'engine off: the pump is cooling it') && t.some((x) => /^Turbo pump running on/.test(x)), t.join(' | '));
+        await clicks.BTN_PAGE();                           // the Turbo page
+        t = await render();
+        const h0 = parseFloat(t[0]), p0 = after(t, 'Bearing will peak at');
+        assert(has(t, 'Engine off - pump cooling') && has(t, 'the pump is cooling it'), t.join(' | '));
+        await quietFor(120, () => says({ pump: 60 }));
+        t = await render();
+        assert(parseFloat(t[0]) < h0 - 40, 'two minutes with no sample and the housing has not cooled: ' + h0 + ' -> ' + t[0]);
+        assert(has(t, 'Engine off - pump cooling'), 'the pump still reported running: ' + t.join(' | '));
+        await quietFor(10, () => says({ pump: 0 }));       // the pump stops
+        t = await render();
+        assert(has(t, 'Engine off - soaking') && has(t, 'Pump stopped') && has(t, 'pump not running'), t.join(' | '));
+        assert(after(t, 'Bearing will peak at') > p0 + 5, 'the pump stopped early and the peak did not rise: ' + p0 + ' -> ' + after(t, 'Bearing will peak at'));
+        dmeFake.x = {};                                    // the reader goes silent; ten more minutes of nothing
+        await quietFor(600);
+        t = await render();
+        assert(!t.some((x) => /^Pump/.test(x)) && has(t, 'Engine off - soaking'), 'the pump\'s old state is still shown: ' + t.join(' | '));
+        assert(parseFloat(t[0]) < h0 - 200, 'twelve minutes parked: ' + h0 + ' -> ' + t[0]);
+    })],
+    ['the pump is counted only as far as it is known: seen stopped or faulty counts for nothing, whatever the setting', async () => withDme(async () => {
+        /** the Turbo page 6 s after a stop from 5 hard minutes, with what the DME says after the stop */
+        const stopWith = async (saved, x) => {
+            await start(saved);
+            drive(HARD, 300);
+            says({ pump: 60 });                            // (running: says nothing about after the stop)
+            drive(STOPPED, 1);
+            await quietFor(5, () => { if (x) says(x); else dmeFake.x = {}; });
+            await clicks.BTN_PAGE();
+            return render();
+        };
+        const worst = after(await stopWith(null, null), 'Bearing will peak at');
+        const hoped = after(await stopWith({ turboPump: 'count' }, null), 'Bearing will peak at');
+        assert(hoped < worst - 10, 'counted on by the setting, nothing known: ' + hoped + ' against ' + worst);
+        const seenOn = await stopWith(null, { pump: 60 });
+        assert(after(seenOn, 'Bearing will peak at') < worst - 10 && has(seenOn, 'the pump is cooling it'), 'seen running counts without the setting: ' + seenOn.join(' | '));
+        const seenOff = await stopWith({ turboPump: 'count' }, { pump: 0 });
+        assert(Math.abs(after(seenOff, 'Bearing will peak at') - worst) <= 2 && has(seenOff, 'pump not running'), 'seen stopped, yet counted: ' + after(seenOff, 'Bearing will peak at') + ' against ' + worst);
+        const fault = await stopWith({ turboPump: 'count' }, { pump: 60, pumpFault: 3 });
+        assert(Math.abs(after(fault, 'Bearing will peak at') - worst) <= 2, 'a faulty pump was counted: ' + after(fault, 'Bearing will peak at') + ' against ' + worst);
+        assert(has(fault, 'Pump: fault reported') && has(fault, 'pump fault: not counted') && has(fault, 'Engine off - soaking'), fault.join(' | '));
+        assert(!has(fault, 'the pump is cooling it') && !has(fault, 'Engine off - pump cooling'), 'a faulty pump shown as cooling: ' + fault.join(' | '));
+    })],
+    ['what the look-ahead promised before the stop is what the model then does', async () => withDme(async () => {
+        // counted on by the setting, with a car that says nothing about its pump: the figure shown while
+        // driving must not be beaten once stopped (it was: the look-ahead had the pump, the model had not)
+        for (const saved of [{ turboPump: 'count' }, null]) {
+            await start(saved);
+            drive(HARD, 300);
+            const before = (await render()).map((x) => /bearing soaks to (\d+)/.exec(x)).find(Boolean);
+            assert(before, 'no soak figure while driving');
+            drive(STOPPED, 1);
+            await clicks.BTN_PAGE();
+            let most = 0;
+            for (let i = 0; i < 40; i++) { await quietFor(10); most = Math.max(most, after(await render(), 'Bearing will peak at')); }
+            assert(most <= Number(before[1]) + 3, JSON.stringify(saved) + ': promised ' + before[1] + ' while driving, reached ' + most + ' once stopped');
+        }
+    })],
     ['gentle driving clears it', async () => {
         await start();
         drive(HARD, 300);
@@ -447,6 +549,6 @@ const checks = [
         try { await fn(); } catch (e) { failed.push(name); console.error('FAIL ' + name + ': ' + e.message); }
     }
     if (failed.length) process.exit(1);
-    console.log('Warm-Up checks passed (' + checks.length + ': the heat model\'s cool-down, clock jumps, all six tabs, gearbox oil, drives, Ready?, the widget, the cluster icon).');
+    console.log('Warm-Up checks passed (' + checks.length + ': the heat model\'s cool-down, the pump and the clock after a stop, clock jumps, all six tabs, gearbox oil, drives, Ready?, the widget, the cluster icon).');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });

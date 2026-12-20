@@ -63,6 +63,13 @@ jobs:
       - run: node kit/tools/test_fastkw.js
       - run: node kit/tools/test_widget_fixes.js
       - run: node kit/tools/test_warmup.js
+      # this fork's own: the turbo heat model, the DME reader, the turbo report, the cluster icon, Slot Lab, E85 Blend
+      - run: node kit/tools/test_turbo_thermal.js
+      - run: node kit/tools/test_dme_exhaust.js
+      - run: node kit/tools/test_turbo_report.js
+      - run: node kit/tools/test_cluster_render.js
+      - run: node kit/tools/test_slot_lab.js
+      - run: node kit/tools/test_e85.js
       - run: node kit/tools/test_draggy.js
       - run: node kit/tools/test_dyno.js
       - run: node kit/tools/test_brake_test.js

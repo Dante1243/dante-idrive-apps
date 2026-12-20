@@ -14,7 +14,7 @@
  *   const dme = new DmeExhaust({ signals: ctx.signals, log: ctx.log });
  *   dme.tick(engineRunning, Date.now());   // call often: it asks about once a second, one at a time
  *   dme.fresh(Date.now())                  // { cat, after } in deg C, each null when not fresh
- *   dme.state                              // 'off' | 'reading' | 'no answer' | 'unavailable'
+ *   dme.state                              // 'off' | 'reading' | 'after-run' | 'no answer' | 'unavailable'
  *
  * A DME that answers neither is asked again only every 30 s, so it costs the car next to nothing.
  *
@@ -26,13 +26,20 @@
  * are from the DME8FF_R description; which of them a given car answers is what the log is for.
  *
  *   dme.extra(Date.now())                  // { flap: 35, afterRun: 120, ... }, null when not known
+ *   dme.times()                            // { flap: <the 'now' it was read at>, ... }: to use a reading once
+ *   dme.answers()                          // { flap: 'y' | 'n' | 'odd' | '?' }: what this car has
  *
- * For AFTER_OFF_MS after the engine stops it keeps asking about the pump and fan only, to see
- * the after-run happen; then it is silent until the engine runs again.
+ * For AFTER_OFF_MS after the engine stops it keeps asking about the pump and fan only, every 2 s, to
+ * see the after-run happen; while the pump is reported running it goes on, to AFTER_OFF_MAX_MS at
+ * most. Then it is silent until the engine runs again.
+ *
+ * A value outside what its EXTRA entry allows is not used, but it is not "no answer" either: the log
+ * says what came, and answers() says 'odd'. A value that has answered once is never given up on.
  */
 const DME = 0x12;
 const POLL_MS = 1000, RETRY_MS = 30000, FRESH_MS = 3000, GIVE_UP = 5;
-const EXTRA_PER_ASK = 2, EXTRA_FRESH_MS = 30000, EXTRA_GIVE_UP = 3, EXTRA_RETRY_MS = 600000, AFTER_OFF_MS = 180000;
+const EXTRA_PER_ASK = 2, EXTRA_FRESH_MS = 30000, EXTRA_GIVE_UP = 3, EXTRA_RETRY_MS = 600000;
+const AFTER_OFF_MS = 180000, AFTER_OFF_MAX_MS = 660000, AFTER_POLL_MS = 2000;
 
 const CAT = [
     { ecu: DME, obd: '3C', bytes: 2, factor: 0.1, offset: -40, min: -40, max: 1200, timeoutMs: 1500 },
@@ -43,7 +50,8 @@ const AFTER = [
     { ecu: DME, did: '582F', bytes: 2, signed: true, factor: 0.1, offset: -273.14, min: -40, max: 1200, timeoutMs: 1500 },
 ];
 
-const one = (did, o) => [Object.assign({ ecu: DME, did, bytes: 2, timeoutMs: 1500 }, o)];
+// (size, sign and factor of each as the DME8FF_R description gives them; ok = what is believable, checked here)
+const one = (did, o) => { const c = Object.assign({ ecu: DME, did, bytes: 2, timeoutMs: 1500 }, o), ok = [c.min, c.max]; delete c.min; delete c.max; const l = [c]; l.ok = ok; return l; };
 const EXTRA = {
     flap: one('58D3', { factor: 0.5, min: 0, max: 360 }),                     // grille air flap now, degrees
     flapSet: one('58D2', { factor: 0.5, min: 0, max: 360 }),                  // ... and where the DME wants it
@@ -53,11 +61,11 @@ const EXTRA = {
     afterRun: one('59DB', { min: 0, max: 3600 }),                             // s the turbo coolant pump is to run on
     pump: one('6504', { signed: true, factor: 0.01, min: -1, max: 101 }),     // turbo coolant pump drive, %
     pumpRpm: one('5910', { bytes: 1 }),                                       // ... its speed asked for
-    pumpFault: one('555B', { bytes: 1, min: 0, max: 3 }),                     // 0 = pump OK, 3 = not OK
+    pumpFault: one('555B', { bytes: 1 }),                                     // 0 = pump OK, 3 = not OK
     fan: one('5594', { signed: true, factor: 0.01, min: -1, max: 101 }),      // electric fan asked for, %
     air: one('5812', { factor: 0.1, min: 0, max: 2000 }),                     // kg/h through the air mass meter
     fuel: one('4521', { factor: 0.1, min: 0, max: 400 }),                     // kg/h of fuel
-    lambda: one('5889', { factor: 0.000244140625, min: 0.4, max: 8 }),        // measured lambda
+    lambda: one('5889', { factor: 0.000244140625, min: 0.4, max: 16.1 }),     // measured lambda (16 = fuel cut off)
     stood: one('5823', {}),                                                   // s the engine had stood
 };
 const AFTER_OFF = ['pump', 'pumpRpm', 'afterRun', 'pumpFault', 'fan'];
@@ -94,11 +102,12 @@ class DmeExhaust {
     tick(running, now) {
         if (running) this.ranAt = now;
         else {
-            // just stopped: watch the pump run on, for a few minutes and no longer
+            // just stopped: watch the pump run on, for a few minutes, longer only while it is seen running
             const watching = this.state === 'reading' || this.state === 'after-run';
-            if (!watching || this.ranAt === null || now - this.ranAt > AFTER_OFF_MS) { if (watching) this.state = 'off'; return; }
+            const p = this.x.pump, pumping = !!p && p.v > 5 && p.at > this.ranAt && now - p.at <= EXTRA_FRESH_MS;
+            if (!watching || this.ranAt === null || now - this.ranAt > (pumping ? AFTER_OFF_MAX_MS : AFTER_OFF_MS)) { if (watching) this.state = 'off'; return; }
             this.state = 'after-run';
-            if (this.busy || now - this.lastAsk < POLL_MS) return;
+            if (this.busy || now - this.lastAsk < AFTER_POLL_MS) return;
             this.lastAsk = now;
             this.busy = true;
             this.more(now, AFTER_OFF).catch(() => {}).then(() => { this.busy = false; });
@@ -117,13 +126,23 @@ class DmeExhaust {
         if (this._init) { await this._init; this._init = null; }
         for (let n = 0, tried = 0; n < EXTRA_PER_ASK && tried < names.length; tried++) {
             const name = names[this.turn++ % names.length];
-            const e = this.x[name] || (this.x[name] = { v: null, at: -1e12, miss: 0, next: -1e12 });
+            const e = this.x[name] || (this.x[name] = { v: null, at: -1e12, miss: 0, next: -1e12, odd: null });
             if (now < e.next) continue;
             n++;
-            const v = await rd.value(name, EXTRA[name]);
-            if (v === null) { if (++e.miss >= EXTRA_GIVE_UP) { if (e.miss === EXTRA_GIVE_UP) this.log.info('DME ' + name + ' (' + EXTRA[name][0].did + '): no answer'); e.next = now + EXTRA_RETRY_MS; } continue; }
-            if (e.at < 0) this.log.info('DME ' + name + ' (' + EXTRA[name][0].did + '): answers, ' + v);
-            e.v = v; e.at = now; e.miss = 0;
+            const v = await rd.value(name, EXTRA[name]), ok = EXTRA[name].ok, id = 'DME ' + name + ' (' + EXTRA[name][0].did + '): ';
+            if (v === null) {
+                // one that has answered before is only busy or asleep now: it keeps its turn
+                if (++e.miss >= EXTRA_GIVE_UP && e.at < 0 && e.odd === null) { if (e.miss === EXTRA_GIVE_UP) this.log.info(id + 'no answer'); e.next = now + EXTRA_RETRY_MS; }
+                continue;
+            }
+            e.miss = 0;
+            if ((ok[0] != null && v < ok[0]) || (ok[1] != null && v > ok[1])) {      // it answers, with something not believable
+                if (e.odd === null) this.log.info(id + 'answers, but ' + v + ' is outside ' + ok[0] + '..' + ok[1]);
+                e.odd = v;
+                continue;
+            }
+            if (e.at < 0) this.log.info(id + 'answers, ' + v);
+            e.v = v; e.at = now;
         }
     }
 
@@ -146,6 +165,20 @@ class DmeExhaust {
         }
     }
 
+    /** Which EXTRA values this car has: 'y' answered, 'odd' answered only with values out of range, 'n' asked and never answered, '?' not settled yet. */
+    answers() {
+        const out = {};
+        for (const name of Object.keys(EXTRA)) { const e = this.x[name]; out[name] = e && e.at > -1e12 ? 'y' : e && e.odd !== null ? 'odd' : e && e.miss >= EXTRA_GIVE_UP ? 'n' : '?'; }
+        return out;
+    }
+
+    /** When each EXTRA value was last read (the 'now' given to tick), null if never: to count a reading once. */
+    times() {
+        const out = {};
+        for (const name of Object.keys(EXTRA)) { const e = this.x[name]; out[name] = e && e.at > -1e12 ? e.at : null; }
+        return out;
+    }
+
     /** The EXTRA values by name: a number while it is at most 30 s old, else null. */
     extra(now) {
         const out = {};
@@ -159,4 +192,4 @@ class DmeExhaust {
     }
 }
 
-module.exports = { DmeExhaust, CAT, AFTER, EXTRA, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS };
+module.exports = { DmeExhaust, CAT, AFTER, EXTRA, AFTER_OFF, POLL_MS, RETRY_MS, FRESH_MS, EXTRA_PER_ASK, EXTRA_FRESH_MS, AFTER_OFF_MS, AFTER_OFF_MAX_MS, AFTER_POLL_MS };

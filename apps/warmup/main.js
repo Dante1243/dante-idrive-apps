@@ -55,6 +55,8 @@ const Drives = require('./drives');
 const { ClusterBadge } = require('./cluster_badge');
 const { TurboThermal } = require('./turbo_thermal');
 const { DmeExhaust } = require('./dme_exhaust');
+const { TurboReport } = require('./turbo_report');
+const { qrLogSheet } = require('./kit/qrlog');
 const fs = require('fs');
 const path = require('path');
 const { SlotLab, parseStatus, snapshot, explain, hex } = require('./slot_lab');
@@ -188,6 +190,17 @@ mgu.run({
         let learnedSaved = 0;
         const saveLearned = () => { if (LEARNED) try { fs.writeFileSync(LEARNED, JSON.stringify({ learn: turbo.learn.map((x) => Math.round(x * 10) / 10) })); } catch (e) { ctx.log.warn('save learned: ' + e); } };
         process.on('exit', () => { if (learnedSaved) saveLearned(); });
+        // what the car's own readings said over the drives, to fit the model to: Settings > Turbo report as QR
+        const report = new TurboReport({ version: ctx.spec && ctx.spec.version, file: ctx.dataDir ? path.join(ctx.dataDir, 'turbo_report.json') : null });
+        let reportSaved = 0;
+        process.on('exit', () => { if (reportSaved) report.save(); });
+        if (ctx.settingsRow) {
+            ctx.settingsRow({
+                label: 'Turbo report as QR', value: 'What the car reports, for a phone camera',
+                open: () => qrLogSheet({ title: 'Turbo report', plain: true, text: () => report.text({ answers: dme.answers(), learn: turbo.learn, dme: dme.state }), app: 'Warm-Up', version: ctx.spec && ctx.spec.version,
+                    help: ['Point the phone camera at the code:', 'it reads as plain text, no app needed.', 'Several pages: one photo each.'] }),
+            });
+        }
 
         /* ---------- cluster badge: oil telltale on the instrument cluster ---------- */
         // Needs robertnisipeanu's cluster-render installed; a no-op without it (see CLUSTER.md).
@@ -230,22 +243,63 @@ mgu.run({
 
         /* ---------- tracking ---------- */
         let dmeX = {};               // the DME's other readings (dme_exhaust.js EXTRA), null where not known
+        // the electric turbo coolant pump after a stop, as far as it is known (pumpState below)
+        let pump = { fault: false, seen: null, on: false, left: 0 };
+        let offAt = null, wasRun = false, planAtStop = null, pumpLast = null;
+        const PUMP_MIN_S = 30, PUMP_MAX_S = 600;
+        /**
+         * The electric turbo coolant pump: whether it counts in the bearing's soak, and for how long.
+         *   fault  the DME reports it faulty: never counted
+         *   seen   what the DME says of it now; stopped, only what it has said SINCE the stop (a reading from
+         *          before the stop says nothing about after it), null where it has said nothing
+         *   on     counted in the model right now (engine off)
+         *   left   s it is counted for in the look-ahead (turbo.pumpFor)
+         * Running, the look-ahead asks "if switched off now": nothing by default (the worst case); by the setting,
+         * the DME's own after-run time (nothing where it plans none), else a set time. Stopped: a pump seen running
+         * counts whatever the setting, for the rest of the plan and never under half a minute more; a pump seen
+         * stopped counts for nothing whatever the setting; where the car does not say, the setting decides, for
+         * the rest of the plan - in the model as it runs and in the look-ahead alike.
+         */
+        function pumpState(d, m) {
+            const running = G.isNum(d.rpm) && d.rpm > 300, count = settings.get('turboPump') === 'count';
+            const fault = dmeX.pumpFault === 3, now = G.isNum(dmeX.pump) ? dmeX.pump > 5 : null;
+            const plan = G.isNum(dmeX.afterRun) ? Math.min(dmeX.afterRun, PUMP_MAX_S) : null;
+            if (running) {
+                wasRun = true; offAt = null; pumpLast = null; planAtStop = plan;
+                return { fault, seen: now, on: false, left: fault || !count ? 0 : plan !== null ? plan : turbo.k.pumpRun };
+            }
+            if (wasRun) { wasRun = false; offAt = m; }
+            const at = dme.times().pump, since = offAt === null ? Infinity : (m - offAt) / 1000;
+            const seen = now !== null && (offAt === null || (at !== null && at >= offAt)) ? now : null;
+            if (seen !== null) pumpLast = seen;
+            if (fault || pumpLast === false) return { fault, seen, on: false, left: 0 };
+            const total = pumpLast ? (planAtStop > 0 ? planAtStop : turbo.k.pumpRun) : planAtStop !== null ? planAtStop : turbo.k.pumpRun;
+            // (seen running: half a minute more at least; last seen running, or only hoped for: the rest of the plan)
+            const left = seen ? Math.max(total - since, PUMP_MIN_S) : pumpLast || count ? Math.max(total - since, 0) : 0;
+            return { fault, seen, on: left > 0, left };
+        }
         const hist = [];             // [t, oil, coolant, rpm, speed, gearbox] every 5 s, 20 min; t = steady clock (mono)
         const thist = [];            // [t, housing, downpipe], the same
         const power = [];            // [wall t, rpm, kW] every second, 3 min: the Ready? tab's cool-down chart
-        let lastHist = 0, lastT = 0, lastLog = 0, lastKeep = 0, lastPow = 0;
+        let lastHist = 0, lastT = 0, lastM = 0, lastRealM = 0, lastLog = 0, lastKeep = 0, lastPow = 0;
+        const QUIET_MS = 1000, STALE_MS = 10000, SETTLED_MS = 900000;
         const parked = (d) => !d.demo && G.isNum(d.speed) && d.speed < 1;
-        car.onSample((d, t) => {
-            // sample times (the demo replays late steps with theirs) are wall-clock: a step back counts as no time
-            const dt = lastT ? G.clamp(t - lastT, 0, 250) / 1000 : 0, m = mono(); lastT = t;
+        /** One step of everything that follows the car: d its data, t the wall clock, m the steady clock (both ms). */
+        function step(d, t, m) {
+            // On the car: the steady clock, so the head unit's wall clock may jump as it likes and a car that sends
+            // few samples loses no time (a second a step at most: a stalled clock never leaps). The demo replays
+            // late steps with their own wall-clock times: there a step back counts as no time.
+            const dt = d.demo ? (lastT ? G.clamp(t - lastT, 0, 250) / 1000 : 0) : (lastM ? G.clamp(m - lastM, 0, 1000) / 1000 : 0);
+            lastT = t; lastM = m;
             let fresh = { cat: null, after: null };
-            if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); dmeX = dme.extra(m); }
-            // the electric turbo coolant pump: counted on only by the setting, for as long as the DME says it will
-            // run it (while that is known and the pump is not reported faulty), else a set time
-            // (stopped with the pump reported running, it is counted whatever the setting: it is not a hope then)
-            const stopped = !(G.isNum(d.rpm) && d.rpm > 300), pumping = G.isNum(dmeX.pump) && dmeX.pump > 5;
-            turbo.pumpFor = dmeX.pumpFault === 3 || !(settings.get('turboPump') === 'count' || (stopped && pumping)) ? 0 : G.isNum(dmeX.afterRun) && dmeX.afterRun > 0 ? Math.min(dmeX.afterRun, 600) : stopped || !G.isNum(dmeX.afterRun) ? turbo.k.pumpRun : 0;
-            turbo.update(Object.assign({}, d, { catDme: fresh.cat, afterCatDme: fresh.after, pumpOn: G.isNum(dmeX.pump) && dmeX.pump > 5 }), dt);
+            if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); dmeX = dme.extra(m); } else dmeX = {};
+            pump = pumpState(d, m);
+            turbo.pumpFor = pump.left;
+            turbo.update(Object.assign({}, d, { catDme: fresh.cat, afterCatDme: fresh.after, pumpOn: pump.on }), dt);
+            // long stopped, nothing changes any more: the report and the log need not be written every minute
+            const settled = !turbo.running && (offAt === null || m - offAt > SETTLED_MS);
+            if (!d.demo) report.sample(d, turbo, dmeX, dt, dme.times());
+            if (!d.demo && !settled && m - reportSaved > 60000) { reportSaved = m; report.save(); }
             slowNow = !(G.isNum(d.speed) && d.speed >= 20);
             if (turbo.learning && m - learnedSaved > 60000) { learnedSaved = m; saveLearned(); }
             if (G.isNum(d.rpm) && m - lastPow > 1000) {
@@ -260,7 +314,7 @@ mgu.run({
                 while (thist.length > 240) thist.shift();
             }
             // for checking it against a thermocouple, should anyone ever fit one
-            if (G.isNum(turbo.Th) && m - lastLog > 5000) {
+            if (G.isNum(turbo.Th) && m - lastLog > (settled ? 60000 : 5000)) {
                 lastLog = m;
                 ctx.log.info('turbo gas ' + (G.isNum(turbo.Tg) ? Math.round(turbo.Tg) : '-') + ' housing ' + Math.round(turbo.Th) + ' hot spot ' + Math.round(turbo.Thot) + ' wheel ' + Math.round(turbo.Tw) + ' downpipe ' + Math.round(turbo.downpipe) + ' (' + turbo.dpPart + ') lump ' + Math.round(turbo.Td) + ' pipe ' + Math.round(turbo.Tp)
                     + ' cat ' + Math.round(turbo.Tc) + ' dme ' + (G.isNum(turbo.catDme) ? Math.round(turbo.catDme) : '-') + ' (' + dme.state + ', learned ' + turbo.learn.map((x) => Math.round(x)).join('/') + ')'
@@ -269,14 +323,30 @@ mgu.run({
                     + ' boost ' + (G.isNum(d.boost) ? d.boost.toFixed(2) : '-') + (turbo.boostOk ? '' : '?') + ' amb ' + (G.isNum(d.ambient) ? Math.round(d.ambient) : '-')
                     + ' oil ' + (G.isNum(d.oil) ? Math.round(d.oil) : '-') + ' coolant ' + (G.isNum(d.coolant) ? Math.round(d.coolant) : '-') + ' flow ' + turbo.flow.toFixed(1) + ' g/s'
                     // what the DME says, to fit the model to this car: flaps, pump, air (kg/h / 3.6 = g/s), ...
-                    + ' | dme ' + Object.keys(dmeX).map((k) => k + ' ' + (G.isNum(dmeX[k]) ? Math.round(dmeX[k] * 100) / 100 : '-')).join(' ') + ' pumpFor ' + turbo.pumpFor);
+                    + ' | dme ' + Object.keys(dmeX).map((k) => k + ' ' + (G.isNum(dmeX[k]) ? Math.round(dmeX[k] * 100) / 100 : '-')).join(' ') + ' pump ' + (pump.fault ? 'fault' : pump.seen === null ? 'unknown' : pump.seen ? 'on' : 'off') + (pump.on ? ' counted' : '') + ' for ' + Math.round(pump.left));
             }
             // Slot Lab: a trial only ever runs at a standstill, and runs out unless it is kept alive
             if (lab.trial) {
                 if (!parked(d)) { lab.abort('Stopped: the car moved'); badgeApply(); } else if (m - lastKeep > LAB_KEEP_MS) { lastKeep = m; lab.keepAlive(); }
             }
             clusterTick(d, m);
-        }, () => { hist.length = 0; thist.length = 0; power.length = 0; turbo.reset(); if (badge) badge.setState('off'); });
+        }
+        car.onSample((d, t) => { const m = mono(); lastRealM = m; step(d, t, m); },
+            () => { hist.length = 0; thist.length = 0; power.length = 0; turbo.reset(); if (badge) badge.setState('off'); });
+        // Parked with the engine off the car sends next to no samples, and the minutes after a stop are the ones the
+        // bearing soaks in and the pump runs on in: without this the model, the DME reader and the screens stood
+        // still there ("Turbo pump running on" for as long as nothing moved). So a clock, and every frame, carry on
+        // with the car's last data once a second has gone by with no sample. (An rpm that has not been sent for ten
+        // seconds is not a running engine, whatever it last said: a running engine's rpm never stands still.)
+        function quiet() {
+            const m = mono();
+            if (!lastM || m - lastM < QUIET_MS) return;
+            const d = car.data();
+            if (!d || d.demo) return;
+            step(m - lastRealM > STALE_MS && G.isNum(d.rpm) && d.rpm > 300 ? Object.assign({}, d, { rpm: 0, torque: 0 }) : d, Date.now(), m);
+        }
+        const quietTimer = setInterval(quiet, QUIET_MS);
+        if (quietTimer.unref) quietTimer.unref();
 
         // The Test icon's end and the icon's state also run on a clock and on every frame, not only on the
         // car's samples: parked with the engine off the car sends next to none, and the Test icon then
@@ -317,11 +387,11 @@ mgu.run({
         }
         /** The cool-down as the Ready? tab shows it: seconds of idling until switching off is safe, null when it is. */
         /** The electric turbo coolant pump as the DME reports it: is it running (null: the car does not say). */
-        const pumpOn = () => (G.isNum(dmeX.pump) ? dmeX.pump > 5 : null);
+        const pumpOn = () => (pump.fault ? false : pump.seen);
         /** A line about it and its colour, or null where the car says nothing: running on after a stop, or how long it will. */
         function pumpNote(t) {
             const on = pumpOn(), run = G.isNum(dmeX.afterRun) ? Math.round(dmeX.afterRun) : null;
-            if (dmeX.pumpFault === 3) return ['Turbo pump: fault reported', t.crit];
+            if (pump.fault) return ['Turbo pump: fault reported', t.crit];
             if (!turbo.running) return on === null ? null : on ? ['Turbo pump running on' + (run ? ' (' + shortTime(run) + ')' : ''), GO] : ['Turbo pump stopped', t.dim];
             if (run !== null) return run > 0 ? ['Turbo pump will run on ' + shortTime(run), GO] : ['Turbo pump: no run-on planned', t.dim];
             return on === null ? null : [on ? 'Turbo pump running' : 'Turbo pump off', t.dim];
@@ -454,6 +524,7 @@ mgu.run({
         const shortTime = (s) => (s >= 90 ? '~' + Math.round(s / 60) + ' min' : '~' + Math.max(5, Math.round(s / 5) * 5) + ' s');
 
         function render() {
+            quiet();
             const t = ctx.theme(), d = car.data(), now = Date.now();
             clusterTick(d, mono());
             const cv = ctx.canvas(W, H).clear(t.bg);
@@ -660,9 +731,9 @@ mgu.run({
             const limitC = settings.get('soakLimit');
             if (have && !turbo.running) {
                 // switched off: nothing left to advise, only what it is heading for and whether the pump is on it
-                const over = turbo.soak > limitC;
-                row(328, 'Bearing will peak at', Math.round(T(turbo.soak)) + tU(), over ? t.warn : GO);
-                cv.text(pumpOn() ? 'the pump is cooling it' : pumpOn() === false ? 'pump not running' : over ? 'over ' + Math.round(T(limitC)) + tU() : 'under ' + Math.round(T(limitC)) + tU(), 1552, 354, 22, over ? t.warn : GO, { align: 'right', font: 'bold' });
+                const over = G.isNum(turbo.soak) && turbo.soak > limitC;
+                row(328, 'Bearing will peak at', G.isNum(turbo.soak) ? Math.round(T(turbo.soak)) + tU() : '--', over ? t.warn : GO);
+                cv.text(!G.isNum(turbo.soak) ? '' : pump.fault ? 'pump fault: not counted' : pumpOn() ? 'the pump is cooling it' : pumpOn() === false ? 'pump not running' : over ? 'over ' + Math.round(T(limitC)) + tU() : 'under ' + Math.round(T(limitC)) + tU(), 1552, 354, 22, over ? t.warn : GO, { align: 'right', font: 'bold' });
             } else if (soaked()) {
                 safeTimes(d);
                 row(328, 'Bearing if off now', Math.round(T(turbo.soak)) + tU(), t.warn);
