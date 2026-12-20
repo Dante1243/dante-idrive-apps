@@ -8,6 +8,8 @@
  *   Blend page
  *   - the tank: litres from the car (tank.js: the engine unit's whole-tank level, else the
  *     cluster's gauge), and the ethanol content book-kept from every fill (blend.js)
+ *   - Correct: the ethanol content set by hand (to the percent), for when a fill went by unbooked
+ *     (the app was not running, so the book is off). It is logged, and Undo last takes it back
  *   - the ethanol bar: grey under the range you want, blue in it, amber over it, red past the safe
  *     limit of your tune; the big figure takes the colour of where the tank is
  *   - the target (E0 up to the safe limit): a top-up (one fuel, as little as gets there) and a full
@@ -200,6 +202,22 @@ mgu.run({
             say(x.reset ? 'Took back the reset: tank ' + E(r.s.book.e) : 'Took back ' + x.litres.toFixed(1) + ' l of ' + x.fuel + ': tank ' + E(r.s.book.e));
             return render();
         }
+        /* ---------- the content set by hand: a fill went by unbooked, so the book is off ---------- */
+        let fixE = null;              // the figure being set, in percent, or null
+        const FIX_MAX = 85;
+        function fixOpen() { fixE = Math.max(0, Math.min(FIX_MAX, Math.round(read(Date.now()).s.book.e * 100))); return render(); }
+        const fixStep = (d) => () => { if (fixE !== null) fixE = Math.max(0, Math.min(FIX_MAX, fixE + d)); return render(); };
+        function fixCancel() { fixE = null; return render(); }
+        function fixSave() {
+            if (fixE === null) return render();
+            const r = read(Date.now()), b = r.s.book;
+            b.reset(fixE / 100);
+            if (r.v !== null) r.s.lastV = r.v;      // the tank as it reads now is what that figure is of: no fill left to log
+            if (!r.demo) save();
+            fixE = null;
+            booked('Corrected', b.e);
+            return render();
+        }
         function setAll(fuel) { return () => { const r = read(Date.now()); r.s.book.reset(ef(fuel)); if (r.v !== null) r.s.lastV = r.v; if (!r.demo) save(); say('Tank set to all ' + fuel); return render(); }; }
 
         /* ---------- the tank size, checked against the car ---------- */
@@ -300,11 +318,14 @@ mgu.run({
         function drawTank(cv, t, r) {
             const p = G.panel(cv, t, 24, 44, 470, 468, 'Tank');
             const b = r.s.book, L = lim(), z = zone(b.e, L);
+            if (fixE !== null) return drawFix(cv, t, b, L);
+            // set it by hand (not in the middle of a fill: that one is being worked out from the book)
+            G.button(cv, t, 340, 82, 130, 44, 'Correct', fixOpen, { key: 'fix', busy: !!b.fill || !!b.track });
             cv.text('ETHANOL NOW', 48, 112, 22, t.dim, { font: 'bold', spacing: 1.5 });
             bigE(cv, b.e * 100, 48, 212, 100, zoneCol(t, z), t);
             let note = null, col = t.dim;
             if (z === 'unsafe') { note = 'OVER YOUR ' + E(L.safe) + ' SAFE LIMIT: add 98'; col = crit(t); }
-            else if (!b.known) { note = 'assumed: log a fill or set it on Refuels'; col = t.warn; }
+            else if (!b.known) { note = 'assumed: log a fill, or press Correct'; col = t.warn; }
             else if (z === 'over') { note = 'over your ' + range(L) + ', under the limit'; col = t.warn; }
             else if (z === 'low') note = 'under your ' + range(L);
             else { note = 'in your ' + range(L); col = ETH; }
@@ -325,6 +346,21 @@ mgu.run({
             const lv = r.ignored ? 'ignoring a drop to ' + Math.round(r.ignored.v) + ' l (' + (r.ignored.src === 'kombi' ? 'gauge' : 'engine') + ')'
                 : r.src === 'demo' ? 'level: demo' : r.src ? 'level: ' + (both || SRC[r.src]) + (r.settled ? '' : ', settling') : 'waiting for the car';
             cv.text(lv, 48, 480 + G.toMargin(dy, 13), 20, r.ignored ? t.warn : t.dim, { font: r.ignored ? 'bold' : undefined });
+        }
+
+        /** The Tank panel while the content is being set by hand: the figure, +/-, Save. */
+        function drawFix(cv, t, b, L) {
+            const x = 48, w = 422, e = fixE / 100, z = zone(e, L);
+            cv.text('SET ETHANOL TO', x, 112, 22, t.warn, { font: 'bold', spacing: 1.5 });
+            bigE(cv, fixE, x, 212, 100, zoneCol(t, z), t);
+            cv.text(z === 'unsafe' ? 'OVER YOUR ' + E(L.safe) + ' SAFE LIMIT' : 'the book says ' + E(b.e) + (b.known ? '' : ' (assumed)'), x, 250, 20, z === 'unsafe' ? crit(t) : t.dim, { font: 'bold' });
+            eBar(cv, t, x, 268, w, 38, e, L);
+            const nb = (w - 3 * 10) / 4;
+            [[-5, '- 5'], [-1, '- 1'], [1, '+ 1'], [5, '+ 5']].forEach(([d, l], i) => G.button(cv, t, x + i * (nb + 10), 348, nb, 50, l, fixStep(d),
+                { key: 'fx' + i, busy: d < 0 ? fixE <= 0 : fixE >= FIX_MAX }));
+            const bw = (w - 10) / 2;
+            G.button(cv, t, x, 416, bw, 54, 'Save E' + fixE, fixSave, { key: 'fxsave', primary: true, color: GO });
+            G.button(cv, t, x + bw + 10, 416, bw, 54, 'Cancel', fixCancel, { key: 'fxcancel' });
         }
 
         function drawTarget(cv, t, r) {
@@ -561,7 +597,7 @@ mgu.run({
             return ui.image('MAIN_GFX', cv);
         }
 
-        const go = (i) => { if (setup !== null) return render(); page = (i + PAGES.length) % PAGES.length; return render(); };
+        const go = (i) => { if (setup !== null) return render(); fixE = null; page = (i + PAGES.length) % PAGES.length; return render(); };
         ui.onClick('BTN_PAGE', () => go(page + 1));
         ui.onClick('BTN_PREV', () => go(page - 1));
         ctx.onTab((i) => go(i));
