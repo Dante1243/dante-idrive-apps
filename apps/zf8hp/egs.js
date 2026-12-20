@@ -11,10 +11,11 @@ function payload(did, uds) {
 }
 
 /** layout (optional): this EGS variant's own length for the record - { count } fields shaped like the catalog's
- * first, or { raw: true } for a record whose layout differs and is shown as raw bytes. */
-function decode(did, uds, layout) {
+ * first, or { raw: true } for a record whose layout differs and is shown as raw bytes. catalog (optional): the
+ * variant's own (catalog.js's shape), else GSZFBCE's. */
+function decode(did, uds, layout, catalog) {
     did = String(did).toUpperCase();
-    const base = C.records[did], b = payload(did, uds);
+    const base = (catalog || C).records[did], b = payload(did, uds);
     const meta = !base || !layout ? base : layout.raw ? { length: null, fields: [] }
         : { length: layout.count * base.fields[0].bytes, fields: Array.from({ length: layout.count }, (_, i) =>
             Object.assign({}, base.fields[0], { at: i * base.fields[0].bytes })) };
@@ -30,9 +31,9 @@ function decode(did, uds, layout) {
     return { ok: true, raw: b.toString('hex').toUpperCase(), values, bytes: b.length, decoded: values.length > 0 };
 }
 
-function shiftRecords(family, group) {
+function shiftRecords(family, group, catalog) {
     const f = family === '2' || family === 'cold2' ? 2 : 1;
-    return C.shifts.filter((s) => s.family === f && (group === 'up' ? s.toGear > s.fromGear
+    return (catalog || C).shifts.filter((s) => s.family === f && (group === 'up' ? s.toGear > s.fromGear
         : group === 'skip' ? s.fromGear - s.toGear > 1 : s.fromGear - s.toGear === 1));
 }
 
@@ -54,7 +55,7 @@ function summary(values) {
     return v.length ? { min: Math.min.apply(null, v), max: Math.max.apply(null, v), mean: v.reduce((a, b) => a + b, 0) / v.length, count: v.length } : null;
 }
 
-const TCC = { 0: 'OPEN', 1: 'REGULATED LOW', 2: 'REGULATED HIGH', 3: 'LOCKED LOW', 4: 'LOCKED HIGH',
-    8: 'OPENING', 9: 'TO REGULATED LOW', 10: 'TO REGULATED HIGH', 11: 'TO LOCKED LOW', 12: 'TO LOCKED HIGH' };
+const TCC = { 0: 'Open', 1: 'Regulated low', 2: 'Regulated high', 3: 'Locked low', 4: 'Locked high',
+    8: 'Opening', 9: 'To regulated low', 10: 'To regulated high', 11: 'To locked low', 12: 'To locked high' };
 
 module.exports = { payload, decode, shiftRecords, mapValues, summary, TCC, finite };

@@ -17,11 +17,17 @@
  *            range, board computer, speed, gear, accelerations, tyres ...): no request to any unit, as fast
  *            as the car sends them. Subscribed while shown (and in the background for the trip computer).
  *   Engine   the engine unit's values worth a look, in groups (useful.js: temperatures, oil, fuel, boost,
- *            ignition, VANOS, mixture, battery, wear), each from the first identifier the car answers.
+ *            ignition, VANOS, mixture and wear), each from the first identifier the car answers; then its
+ *            Energy pages: 12 V battery and charging, and (when found) the 48 V battery and DC/DC converter.
  *   Units    "Scan units" asks all control units at once for their SGBD index (UDS 22 F1 50), which names
  *            each unit's type; a unit's page has its standard identification (std.js), the engine unit's
- *            the OBD-II data it supports, and every identifier its catalog lists. "Read all" asks every
- *            one once and keeps what answered in data/scan-<address>.json.
+ *            the OBD-II data it supports, and every identifier its catalog lists except the curated
+ *            battery/converter values reserved for Energy. "Read all" keeps what answered in data/scan-<address>.json.
+ *   Hunter   (Settings > Advanced settings > "Signal Hunter tab (developer)" only, hunter_tab.js): which value
+ *            moves when you do something in the car: Mark before, do it, What changed lists every value the car sent
+ *            differently since; Live, Found (your labels), Playback (a saved window step by step), How it works.
+ *            Listens read only to every status field the apps here declare (hunter_fields.js), nothing is sent,
+ *            and only while this screen is shown on a Hunter page (never in the background, never for the widget).
  *   Widget   the home-screen widget (app.json startWidget): the big one a picture of that screen's gauges,
  *            redrawn up to "Widget redraws" a second, as far from the edges as "Widget picture" says (the
  *            HMI enlarges it, crops and fades its edges); the small one its values as text lines.
@@ -47,23 +53,28 @@ const fs = require('fs');
 const path = require('path');
 const mgu = require('./kit/mgu');
 const G = require('./kit/gauges');
-const { Canvas, withAlpha } = require('./kit/canvas');
+const { ScaledCanvas, withAlpha } = require('./kit/canvas');
 const { Recorder, play } = require('./kit/record');
 const { fitText } = require('./kit/text-layout');
 const { ReadOnlyDiag, MAX_DIDS } = require('./kit/readonly-diag');
 const { hex, NRC } = require('./kit/diag');
+const { watchCondition } = require('./kit/condition');
 const { decode, format, split, SIZE } = require('./kit/sgbd');
 const { ECU } = require('./kit/ecus');
 const pack = require('./kit/pack');
 const STD = require('./std');
 const USEFUL = require('./useful');
+const UNITS = require('./units');
 const SIG = require('./signals');
 const SCR = require('./screens');
 const TRIPS = require('./trips');
 const DEMO = require('./demo');
 const PICK = require('./picker');
 const PAGES = require('./pages');
+const { t: translate, plural } = require('./kit/i18n');
 const Sim = require('./kit/sim');
+const TwinDme = require('./kit/twin_dme');
+const HunterTab = require('./hunter_tab');
 
 const W = 1600, H = 520, COLS = 5, CARDS = 30, ROWS = PAGES.ROWS, ROW_H = PAGES.ROW_H;
 const GO = '#2fd27a';
@@ -77,7 +88,9 @@ const CAT = {
 };
 const INDEX = CAT.json('sgbd_index.json');
 // a unit type without a catalog of its own uses its family's; every value is still asked on the car
-const CLOSEST = { 0x12: 'DME8FF_R' };
+// (0x13: the second engine unit of a V8, DME8FF_L / DME98_L: the same identifiers as its master's, kit/twin_dme.js;
+// only for a V8's index)
+const CLOSEST = { 0x12: 'DME8FF_R', 0x13: 'DME8FF_R' };
 const ABSENT = [0x11, 0x12, 0x31];   // NRCs that mean "this unit has no such value"
 
 // the baked fonts are ASCII + a few signs: German letters spelled out
@@ -115,6 +128,19 @@ mgu.run({
         link.init().catch((e) => log.warn('diagnostic link: ' + e));
         const useDemo = () => settings.get('demo') === 'on' || (settings.get('demo') === 'auto' && !link.available);
         const details = () => !!settings.get('details');
+        // values are read and kept in the car's units (°C, bar, Nm, kW, km, l ...) and shown in the ones Settings names
+        // (units.js); AFR from lambda by the fuel: a diesel's engine unit is a DDE
+        const U = UNITS.units((k) => settings.get(k), () => { const e = engineUnit(); return !!(e && /^DDE/i.test(e.sgbd || '')); });
+        const shownUnit = (u) => U.unit(u);
+        /** a value { n, u } in the shown unit, d its decimals there (d: the item's, in the car's unit); it: its entry (lambda) */
+        const inUnits = (v, it, d) => (v && typeof v.n === 'number' && !v.raw && !v.bad ? U.shown(Object.assign({}, v, { d: v.d != null ? v.d : d }), it) : v);
+        const formatShown = (x, f) => {
+            if (!x || x.why || typeof x.value !== 'number' || !f) return format(x, f);
+            const v = U.shown({ n: x.value, u: f.u });
+            return v.u === f.u ? format(x, f) : format(Object.assign({}, x, { value: v.n, text: undefined }), Object.assign({}, f, { u: v.u }));
+        };
+        /** a number with its unit as text, in the shown unit: 12.3 km -> "7.6 mi" */
+        const unitText = (n, u, d) => { const v = U.shown({ n, u, d }); return v.n.toFixed(v.d) + (v.u ? ' ' + v.u : ''); };
 
         /* ---------- state ---------- */
         const UNITS_FILE = path.join(ctx.dataDir, 'units.json');
@@ -125,13 +151,14 @@ mgu.run({
         const changed = () => { version++; if (loop) loop.kick(); };
         // the car signals' page, as a "unit" for the lists
         const SIGU = { sig: true, addr: 'sig', ver: 0, view: null };
-        const relayout = () => { layoutVer++; units.forEach((u) => { u.view = null; u.eview = null; }); if (soloDme) soloDme.eview = null; SIGU.view = null; changed(); };
+        const relayout = () => { layoutVer++; units.forEach((u) => { u.view = null; u.eview = null; }); if (soloDme) soloDme.eview = null; if (soloSlave) soloSlave.view = null; SIGU.view = null; changed(); };
 
         function makeUnit(addr, index, demo) {
             const variant = index ? INDEX[hex(addr) + ' ' + index] || null : null;
             let sgbd = variant && catalog(variant) ? variant : null, closest = false;
-            if (!sgbd && CLOSEST[addr] && catalog(CLOSEST[addr])) { sgbd = CLOSEST[addr]; closest = true; }
-            const u = { addr, index, variant, sgbd, closest, demo, res: {}, ver: 0, rows: null, view: null, obd: null };
+            const near = CLOSEST[addr] && (addr !== 0x13 || !index || TwinDme.isTwinIndex(index));
+            if (!sgbd && near && catalog(CLOSEST[addr])) { sgbd = CLOSEST[addr]; closest = true; }
+            const u = { addr, index, variant, sgbd, closest, demo, res: {}, ver: 0, rows: null, energyRows: null, view: null, obd: null };
             // what an earlier Read all found (values from then, until read again)
             const old = readJson(scanFile(u), null);
             if (old && old.index === index && !!old.demo === !!demo && old.res) u.res = old.res;
@@ -146,7 +173,7 @@ mgu.run({
         })();
         const unitName = (u) => ECU[u.addr] || u.variant || 'ECU 0x' + hex(u.addr);
         // the engine unit (0x12) is there on every car this is for: its values are read with or without a scan
-        let soloDme = null;
+        let soloDme = null, soloSlave = null;       // the engine unit without a scan; a twin-unit engine's second one
         function engineUnit() {
             const u = units.find((x) => x.addr === 0x12);
             if (u) return u;
@@ -154,12 +181,101 @@ mgu.run({
             if (!soloDme || !!soloDme.demo !== demo) { soloDme = makeUnit(0x12, null, demo); layoutVer++; }
             return soloDme;
         }
-        const unitAt = (addr) => (addr === 0x12 ? engineUnit() : units.find((y) => y.addr === addr) || null);
+        /*
+         * A V8 with two engine units (kit/twin_dme.js): the master's SGBD index says so (asked once, the answer
+         * kept), or a scan found a V8's second unit (0x13, with a V8's index). Its bank's
+         * values then come from the second unit:
+         * on the Engine page under "Bank 2", and for gauges. Never on demo data (the demo car is a B58).
+         */
+        const twin = new TwinDme(link, { dataDir: ctx.dataDir, log });
+        let twinSeen = null;
+        const isTwin = () => twin.twin === true || units.some((u) => u.addr === 0x13 && !u.demo && TwinDme.isTwinIndex(u.index));
+        /** the twin state (or its cylinders per bank) changed: the Useful lists (what each unit lists) and the pages again */
+        function twinCheck() {
+            const now = isTwin() + ':' + twin.perBank;
+            if (now === twinSeen) return;
+            twinSeen = now;
+            units.concat(soloDme ? [soloDme] : [], soloSlave ? [soloSlave] : []).forEach((u) => { u.useful = undefined; });
+            relayout();
+        }
+        /*
+         * The engine's cylinder count, from the engine unit's own list of its misfire monitors (OBD monitor ids A2 ..
+         * = cylinders 1 ..; asked as UDS 22 F6 A0, as M Vitals' kit/dids.js supported() does: the read-only link has
+         * no service 06). Its reply 62 F6 A0 b1 b2 b3 b4 is a bit map of A1 .. C0, b1's top bit A1. B38, B48 and B58
+         * share one SGBD, and a B48 answers the cylinder 5 and 6 identifiers too: with one engine unit, the cylinders
+         * past this count are left out of the Useful lists. Asked once a start (at most CYL_TRIES times, CYL_RETRY_MS
+         * apart, while it doesn't answer or refuses; a short or empty list ends it); 0 = not known, all listed as before.
+         */
+        const CYL_TRIES = 3, CYL_RETRY_MS = 30000;
+        let cylinders = 0, cylTries = 0, cylT = 0, cylPending = false;
+        function cylCheck() {
+            if (cylinders || cylPending || cylTries >= CYL_TRIES || Date.now() - cylT < CYL_RETRY_MS || useDemo() || !link.available) return;
+            cylPending = true; cylTries++; cylT = Date.now();
+            const ok = (x) => (x[0] === 0x62 && x[1] === 0xF6 && x[2] === 0xA0) || (x[0] === 0x7F && x[1] === 0x22);
+            link.physical(0x12, 0x22, [0xF6, 0xA0], 1500, ok).then((x) => {
+                cylPending = false;
+                // no answer or a refusal (which may be another read's: it doesn't name the identifier): asked again
+                if (!x || x[0] !== 0x62) return;
+                if (x.length < 7) { cylTries = CYL_TRIES; return; }
+                const has = (mid) => (x[3 + ((mid - 0xA1) >> 3)] & (0x80 >> ((mid - 0xA1) & 7))) !== 0;
+                let n = 0;
+                while (n < 12 && has(0xA2 + n)) n++;
+                if (!n) { cylTries = CYL_TRIES; return; }
+                cylinders = n;
+                log.info('engine: ' + n + ' cylinders (engine unit list)');
+                units.concat(soloDme ? [soloDme] : []).forEach((u) => { if (u.addr === 0x12) u.useful = undefined; });
+                relayout();
+            }, () => { cylPending = false; });
+        }
+        const wokenT = {};
+        let wasRunning = false, carState;
+        // the car's own state (both copies): the ignition on (diagnosis, standing: 7 and up) counts as on below
+        watchCondition(ctx.signals, log, (n) => { carState = n; });
+        setInterval(() => {
+            try {
+                if (!useDemo() && link.available) twin.detect().then(twinCheck, () => {});
+                twinCheck();
+                cylCheck();
+                // a unit given up on after misses in a row (asleep while the ignition came on, or before the engine
+                // started): asked again at once when the engine starts or the ignition comes on, then every 30 s while
+                // it runs or the ignition is on (diagnosis, standing). Never with both off: requests to a car that is
+                // going to sleep could keep it awake (a parked car's sleep errors in the body module). Waking only lets
+                // it be asked: the reads themselves still happen only while a page, the widget or the trip computer
+                // wants them (#293: the engine unit stayed "not answering" with the engine running, until a scan)
+                const running = engineOn() || carState >= 7, started = running && !wasRunning;
+                wasRunning = running;
+                if (started && !tripsOn()) driveReset('the car was switched on');
+                if (running) units.concat([soloDme, soloSlave]).forEach((u) => {
+                    if (!u || u.demo || !u.silent || (!started && Date.now() - (wokenT[u.addr] || 0) < 30000)) return;
+                    if (started || !wokenT[u.addr]) log.info('unit ' + hex(u.addr) + ': asked again ' + (started ? '(the engine started or the ignition came on)' : '(then every 30 s while it doesn\'t answer)'));
+                    wokenT[u.addr] = Date.now(); u.silent = false; link.wake(u.addr);
+                    changed();
+                });
+            } catch (e) { log.warn('engine units: ' + e); }
+        }, 5000);
+        /** the second engine unit (0x13) of a twin-unit engine, scanned or not; null on any other car and on demo data */
+        function slaveUnit() {
+            if (!isTwin() || useDemo()) return null;
+            const u = units.find((x) => x.addr === 0x13);
+            if (u) return u.demo ? null : u;
+            if (!soloSlave) { soloSlave = makeUnit(0x13, null, false); layoutVer++; }
+            return soloSlave;
+        }
+        /*
+         * A Useful entry's name as shown: on a twin-unit engine the values each unit has for its own bank (those in
+         * USEFUL.BANK2 but its cylinders') are "Bank 1: ..." on the master and "Bank 2: ..." on the second unit.
+         */
+        const PER_BANK = USEFUL.BANK2(4).reduce((m, g) => { g.items.forEach((i) => { if (!/, cylinder \d+$/.test(i.name)) m[i.name] = 1; }); return m; }, {});
+        const bankName = (u, item) => (!u || !PER_BANK[item.name] || !isTwin() ? item.name
+            : u.addr === 0x13 ? 'Bank 2: ' + item.name : u.addr === 0x12 ? 'Bank 1: ' + item.name : item.name);
+        const unitAt = (addr) => (addr === 0x12 ? engineUnit() : addr === 0x13 ? slaveUnit() || units.find((y) => y.addr === addr) || null
+            : units.find((y) => y.addr === addr) || null);
 
         /* ---------- values of a unit ---------- */
         // rows: one per value; key = what is asked ('F190', 'OBD 0C', '4A36'), field = which value of its reply
-        function rowsOf(u) {
-            if (u.rows) return u.rows;
+        function rowsOf(u, energy = false) {
+            if (energy && u.energyRows) return u.energyRows;
+            if (!energy && u.rows) return u.rows;
             const rows = [];
             const add = (key, e, kind) => e.f.forEach((f, i) => rows.push({ key, e, field: i, kind }));
             Object.keys(STD.IDENT).forEach((k) => add(k, STD.IDENT[k], 'std'));
@@ -168,7 +284,7 @@ mgu.run({
                 Object.keys(STD.INFO).forEach((k) => add(k, STD.INFO[k], 'std'));
             }
             const c = catalog(u.sgbd);
-            if (c) {
+            if (c && (energy || !c.builtin || !USEFUL.bySgbd[u.sgbd])) { // curated battery catalogs are reserved for Energy
                 c.meta.order.forEach((did) => {
                     const e = c.dids[did];
                     if (e.sid === undefined) { e.sid = 0x22; e.id = parseInt(did, 16); }
@@ -176,7 +292,7 @@ mgu.run({
                     add(did, e, 'sgbd');
                 });
             }
-            u.rows = rows;
+            if (energy) u.energyRows = rows; else u.rows = rows;
             return rows;
         }
         const enumsOf = (u, row) => (row.kind === 'sgbd' ? catalog(u.sgbd).meta.enums : STD.ENUMS);
@@ -198,18 +314,31 @@ mgu.run({
         // each entry's candidates resolved to rows of this unit; one the unit type doesn't list is left out
         function usefulOf(u) {
             if (u.useful !== undefined) return u.useful;
-            const groups = USEFUL[u.addr];
+            // items marked only: 'twin' / 'single' (useful.js) by the engine's units; the second unit: its bank's list
+            const two = isTwin();
+            const groups = u.addr === 0x13 ? (two ? USEFUL.BANK2(twin.perBank) : null) : USEFUL[u.addr] || USEFUL.bySgbd[u.sgbd];
             if (!groups) return (u.useful = null);
+            // and the engine unit's cylinders past the engine's own count (one engine unit, the count known: cylCheck())
+            const fits = (item) => (!item.only || (item.only === 'twin') === two)
+                && !(u.addr === 0x12 && !two && cylinders && item.cyl > cylinders && !u.demo);
             const index = {};
-            rowsOf(u).forEach((row) => { index[row.key + '/' + row.field] = row; });
+            rowsOf(u, true).forEach((row) => { index[row.key + '/' + row.field] = row; });
             const find = (c) => index[c.indexOf('/') > 0 ? c : c + '/0'];
-            u.useful = groups.map((g) => ({
-                group: g.group,
-                items: g.items.map((item) => {
+            u.useful = groups.map((g) => {
+                const items = g.items.filter(fits).map((item) => {
+                    if (item.all) return { item, cands: [], parts: null, members: [] };
                     const cands = (item.c || []).map(find).filter(Boolean), parts = item.minus ? item.minus.map(find) : null;
                     return (parts ? parts.every(Boolean) : cands.length) ? { item, cands, parts } : null;
-                }).filter(Boolean),
-            })).filter((g) => g.items.length);
+                }).filter(Boolean);
+                // an "all" entry (every cylinder's misfires): the entries before it whose name starts with its prefix,
+                // read as its parts; one with fewer than two of them is left out
+                items.forEach((ur) => {
+                    if (!ur.members) return;
+                    ur.members = items.filter((m) => !m.members && !m.parts && m.item.name.indexOf(ur.item.all) === 0);
+                    ur.parts = ur.members.map((m) => m.cands[0]);
+                });
+                return { group: g.group, items: items.filter((ur) => !ur.members || ur.members.length >= 2) };
+            }).filter((g) => g.items.length);
             return u.useful;
         }
         // could the unit have it? (not refused as missing, OBD PID supported or not known yet)
@@ -241,6 +370,17 @@ mgu.run({
         const usefulRows = (u, ur) => (ur.parts ? ur.parts : [active(u, ur)]).filter(Boolean);
         /** a Useful entry's value: what usefulOne gives (for a "minus" entry the difference of its two) */
         function usefulRaw(u, ur) {
+            // every cylinder's: the total as its number, each cylinder's count in cyls (null: none yet)
+            if (ur.members) {
+                const vs = ur.members.map((m) => usefulRaw(u, m)), cyls = vs.map((v) => (typeof v.n === 'number' ? v.n : null));
+                if (cyls.every((c) => c === null)) return vs[0] || { s: 'absent' };
+                return { n: cyls.reduce((a, c) => a + (c || 0), 0), u: '', cyls, names: ur.members.map((m) => m.item.cyl || '?') };
+            }
+            // this drive's total (useful.js count) once its value reads, 0 until its first reading this drive
+            if (ur.item.count) {
+                const a = active(u, ur), v = a ? usefulOne(u, ur, a) : { s: 'absent' };
+                return typeof v.n === 'number' || v.text !== undefined ? { n: dc.get(countKey(u, a.key)), u: '' } : v;
+            }
             if (ur.parts) {
                 const a = usefulOne(u, ur, ur.parts[0]), b = usefulOne(u, ur, ur.parts[1]);
                 return typeof a.n === 'number' && typeof b.n === 'number' ? { n: a.n - b.n, u: a.u } : typeof a.n === 'number' ? b : a;
@@ -250,9 +390,10 @@ mgu.run({
         const refusal = (r) => (details() ? 'refused: ' + (NRC[r.nrc] || 'NRC ' + hex(r.nrc)) : 'not available');
         /** what a Useful entry shows: { text, dim, warn } */
         function usefulValue(u, ur) {
-            const it = ur.item, v = usefulRaw(u, ur);
+            const it = ur.item, v = inUnits(usefulRaw(u, ur), it, it.d == null ? 2 : it.d);
+            if (v.cyls) return { text: v.n + ' total  ·  ' + v.cyls.map((c) => (c === null ? '-' : c)).join('  ') };
             if (typeof v.n === 'number') {
-                const s = v.n.toFixed(it.d == null ? 2 : it.d);
+                const s = v.n.toFixed(v.d == null ? 2 : v.d);
                 return { text: (/^-0(\.0+)?$/.test(s) ? s.slice(1) : s) + (v.u ? ' ' + v.u : '') };       // no "-0.00"
             }
             if (v.text !== undefined) return { text: v.text };
@@ -264,7 +405,7 @@ mgu.run({
             return { text: '...', dim: true };
         }
         /** where a Useful entry's value comes from: its identifier ('4402', '4205 - 4201') */
-        const usefulSource = (u, ur) => (ur.parts ? ur.item.minus.join(' - ') : ((a) => (a ? a.key + (a.field ? '/' + a.field : '') : ''))(active(u, ur)));
+        const usefulSource = (u, ur) => (ur.members ? ur.parts.map((r) => r.key).join(' ') : ur.parts ? ur.item.minus.join(' - ') : ((a) => (a ? a.key + (a.field ? '/' + a.field : '') : ''))(active(u, ur)));
 
         /** a unit's page: the rows the Show setting lets through */
         function view(u) {
@@ -281,21 +422,54 @@ mgu.run({
         }
         /** the Engine page: the engine unit's Useful list, those it may have; for a type without one, its OBD-II values */
         function engineView() {
-            const u = engineUnit();
-            if (u.eview && u.eview.ver === u.ver) return u.eview.rows;
+            const u = engineUnit(), s2 = slaveUnit(), ver = u.ver + ':' + (s2 ? s2.addr + '.' + s2.ver : '-');
+            if (u.eview && u.eview.ver === ver) return u.eview.rows;
             const rows = [], groups = usefulOf(u);
+            const mayHave = (x, ur) => (ur.parts ? ur.parts.every((p) => maybe(x, p)) : ur.cands.some((r) => maybe(x, r)));
             if (groups && groups.length) {
                 groups.forEach((g) => {
-                    const items = g.items.filter((ur) => (ur.parts ? ur.parts.every((p) => maybe(u, p)) : ur.cands.some((r) => maybe(u, r))));
+                    if (g.group === '12 V') return;    // shown on Energy, but remains available to gauges
+                    const items = g.items.filter((ur) => mayHave(u, ur));
                     if (!items.length) return;
                     rows.push({ header: g.group });
                     items.forEach((ur) => rows.push({ useful: ur }));
+                });
+                // a twin-unit engine: bank 2's values from its own unit, each row with that unit
+                (s2 ? usefulOf(s2) || [] : []).forEach((g) => {
+                    const items = g.items.filter((ur) => mayHave(s2, ur));
+                    if (!items.length) return;
+                    rows.push({ header: translate('Bank 2') + ': ' + translate(g.group) });
+                    items.forEach((ur) => rows.push({ unit: s2, useful: ur }));
                 });
             } else {
                 const obd = rowsOf(u).filter((row) => row.kind === 'obd' && maybe(u, row));
                 if (obd.length) { rows.push({ header: 'OBD-II' }); obd.forEach((row) => rows.push(row)); }
             }
-            u.eview = { ver: u.ver, rows };
+            u.eview = { ver, rows };
+            return rows;
+        }
+        /** Energy: only the 12 V, 48 V battery and converter values selected in useful.js. */
+        function energyView() {
+            const rows = [], energyUnits = [engineUnit()].concat(
+                units.filter((u) => u.addr !== 0x12 && USEFUL.bySgbd[u.sgbd])
+            );
+            energyUnits.forEach((u) => {
+                (usefulOf(u) || []).forEach((g) => {
+                    if (g.group !== '12 V' && g.group !== '48 V battery' && g.group !== '48 V / 12 V converter') return;
+                    const items = g.items.filter((ur) => (ur.parts ? ur.parts.every((p) => maybe(u, p)) : ur.cands.some((r) => maybe(u, r))));
+                    if (!items.length) return;
+                    rows.push({ header: g.group + ' · ' + unitName(u) });
+                    items.forEach((useful) => rows.push({ unit: u, useful }));
+                });
+            });
+            if (!units.some((u) => u.sgbd === 'BATT48')) {
+                rows.push({ note: true, name: '48 V battery: scan required; absence is inconclusive', text: 'Not identified' });
+            }
+            if (!units.some((u) => u.sgbd === 'PCU48')) {
+                const unsupported = units.some((u) => u.variant === 'PCU48_2');
+                rows.push({ note: true, name: unsupported ? '48 V converter: PCU48_2' : '48 V converter: scan required',
+                    text: unsupported ? 'Unsupported layout' : 'Not identified' });
+            }
             return rows;
         }
 
@@ -312,6 +486,10 @@ mgu.run({
         // a signal shown without details: one whose scaling is known (raw numbers only with the details)
         const sigListed = (it) => details() || !it.raw;
 
+        const GEAR_PROBE = { 'de.bmw.infotainment.displaydata.DisplayDataServer2 functionalLibraryData': 'gear',
+            'de.bmw.infotainment.displaydataserver.DisplayDataServer functionalLibraryData': 'currentGear' };
+        const gearSeen = {};
+        let gearLogs = 0;
         function sigFeed(i, f, v, demo) {
             if (!v || typeof v !== 'object') return;
             const t = Date.now(), key = i + ' ' + f;
@@ -319,25 +497,78 @@ mgu.run({
             else {
                 // the first of each field to the log: what the car really sends (enum names or numbers ...)
                 if (!sigLast[key]) log.info('signal ' + SIG.short(i) + '.' + f + ': ' + JSON.stringify(v).slice(0, 400));
+                // the cluster's display gear (#301): its every new number, which the 400 characters above cut off
+                const gm = GEAR_PROBE[key];
+                if (gm && v[gm] !== gearSeen[key] && gearLogs < 60) { gearSeen[key] = v[gm]; gearLogs++; log.info('display gear: ' + SIG.short(i) + '.' + gm + ' = ' + JSON.stringify(v[gm]) + ' with ' + JSON.stringify({ speed: v.speed, rpm: v.rpm !== undefined ? v.rpm : v.pointerPositionRevolution })); }
                 sigLast[key] = { v, t }; sigAny = true;
             }
             if (f === 'statusInjectionVolume') (demo ? demoFlow : flow).feed(v.injectionVolumeFuelEngine, t);
             sigVer++;
         }
-        function sigStart() {
-            if (sigSubs || !native()) return;
-            sigSubs = [];
-            const fields = SIG.fields();
-            log.info('car signals: subscribing ' + Object.keys(fields).length + ' interfaces');
-            Promise.all(Object.keys(fields).map((i) => {
+        // The interfaces with a field of the trip computer or the fuel scaling (TRIP_IDS and the injection counter) are
+        // watched whole whenever signals are wanted, the screen hidden too: letting go of one interface's other
+        // fields would end its subscription for the trip computer as well. The other interfaces (steering, wheel
+        // speeds, tyres ...) only while a page or the widget shows signals, let go EXTRA_KEEP_MS after they are gone.
+        const TRIP_IDS = ['speed', 'running', 'odo', 'tank'], EXTRA_KEEP_MS = 60000;
+        const tripFields = {};
+        TRIP_IDS.forEach((id) => SIG.sourcesOf(SIG.ITEMS[id]).forEach((x) => { tripFields[x.i + ' ' + x.f] = true; }));
+        tripFields['de.bmw.infotainment.vehicle.CDS2 statusInjectionVolume'] = true;
+        const tripIfaces = {};
+        Object.keys(tripFields).forEach((k) => { tripIfaces[k.split(' ')[0]] = true; });
+        const isTrip = (k) => !!tripIfaces[k.split(' ')[0]];
+        let sigExtra = null, extraHiddenT = 0;
+        function sigWatch(all, pick, into) {
+            return Promise.all(Object.keys(all).map((i) => {
                 const h = {};
-                fields[i].forEach((f) => { h[f] = (v) => sigFeed(i, f, v, false); });
-                return ctx.signals.watch(i, '1', h, log, SIG.POLL[i] ? { pollMs: SIG.POLL[i] } : undefined).then((s) => { sigSubs.push(s); return s; });
-            })).then((all) => log.info('car signals: ' + all.map((s) => SIG.short(s.iface) + (s.error ? ' (error: ' + s.error + ')' : '')).join(' ')));
-            setTimeout(() => {
-                const names = (on) => sigSubs.filter((s) => !!s.available === on).map((s) => SIG.short(s.iface)).join(' ') || 'none';
-                log.info('car signals after 15 s: offered ' + names(true) + '; not offered ' + names(false));
-            }, 15000);
+                all[i].filter((f) => pick(i + ' ' + f)).forEach((f) => { h[f] = (v) => sigFeed(i, f, v, false); });
+                if (!Object.keys(h).length) return null;
+                return ctx.signals.watch(i, '1', h, log, SIG.POLL[i] ? { pollMs: SIG.POLL[i] } : undefined).then((x) => {
+                    // let go while this watch was still being set up: it goes too
+                    if (into.gone) Promise.resolve(x.shutdown && x.shutdown()).catch(() => {});
+                    else into.push(x);
+                    return x;
+                });
+            }).filter(Boolean));
+        }
+        function sigStart(full) {
+            if (!native()) return;
+            const fields = SIG.fields();
+            if (!sigSubs) {
+                sigSubs = [];
+                log.info('car signals: subscribing the trip computer\'s fields');
+                sigWatch(fields, isTrip, sigSubs).then(() => ctx.signals.watch('de.bmw.infotainment.vehicle.Vehicle', '1', {
+                    // the car's pressure unit: boost and tyre pressures come in it
+                    statusNewCurrentUnitsStatusExt: (v) => {
+                        const p = SIG.pressUnitOf(v && v.unitOfMeasurementAirPressure);
+                        if (p === SIG.units.press) return;
+                        SIG.units.press = p;
+                        log.info('car units: pressure ' + (p || '?'));
+                    },
+                }, log)).then((x) => { sigSubs.push(x); log.info('car signals: ' + sigSubs.map((y) => SIG.short(y.iface) + (y.error ? ' (error: ' + y.error + ')' : '')).join(' ')); });
+                setTimeout(() => {
+                    const names = (on) => sigSubs.concat(sigExtra || []).filter((y) => !!y.available === on).map((y) => SIG.short(y.iface)).join(' ') || 'none';
+                    log.info('car signals after 15 s: offered ' + names(true) + '; not offered ' + names(false));
+                }, 15000);
+            }
+            if (full) {
+                extraHiddenT = 0;
+                if (!sigExtra) {
+                    sigExtra = [];
+                    log.info('car signals: subscribing the shown ones too');
+                    sigWatch(fields, (k) => !isTrip(k), sigExtra);
+                }
+            } else if (sigExtra) {
+                if (!extraHiddenT) extraHiddenT = Date.now();
+                else if (Date.now() - extraHiddenT > EXTRA_KEEP_MS) {
+                    const gone = sigExtra;
+                    sigExtra = null; extraHiddenT = 0;
+                    gone.gone = true;
+                    gone.forEach((y) => Promise.resolve(y.shutdown && y.shutdown()).catch(() => {}));
+                    // their last values are old once let go: none shown until new ones come
+                    Object.keys(sigLast).forEach((k) => { if (!isTrip(k) && k.indexOf('de.bmw.infotainment.vehicle.Vehicle statusNewCurrentUnitsStatusExt') !== 0) delete sigLast[k]; });
+                    log.info('car signals: the shown ones let go (hidden ' + EXTRA_KEEP_MS / 1000 + ' s)');
+                }
+            }
         }
 
         /** a signal's value now: { n, u } / { n, raw, x } / { text, dim } / { bad } / null (nothing came) */
@@ -355,18 +586,17 @@ mgu.run({
                 });
             }
             const store = sigDemo() ? sigDemoLast : sigLast;
-            let best = null;
-            SIG.sourcesOf(it).forEach((s) => { const x = store[s.i + ' ' + s.f]; if (x && (!best || x.t > best.x.t)) best = { s, x }; });
+            const best = SIG.pick(it, store);
             return best ? SIG.value(it, best.s, best.x.v) : null;
         }
         /** what a signal shows: { text, dim } */
         function sigText(it) {
-            const v = sigValue(it);
+            const v = inUnits(sigValue(it), it, it.d == null ? 1 : it.d);
             if (!v) return { text: sigSubs || sigDemo() ? 'no data' : '...', dim: true };
             if (v.bad) return { text: 'no data', dim: true };
             if (v.text !== undefined) return { text: v.text, dim: !!v.dim };
             if (v.raw) return { text: v.x ? '0x' + hex(v.n, 4) : String(v.n) };
-            const s = v.n.toFixed(it.d == null ? 1 : it.d);
+            const s = v.n.toFixed(v.d == null ? 1 : v.d);
             return { text: (/^-0(\.0+)?$/.test(s) ? s.slice(1) : s) + (v.u ? ' ' + v.u : '') };
         }
         const sigSource = (it) => (it.tc ? 'trip computer' : it.calc || it.flow ? 'calculated' : SIG.short(it.i) + '.' + it.f) + (it.q ? '  ·  scale?' : it.raw ? '  ·  raw' : '');
@@ -391,19 +621,55 @@ mgu.run({
          * fuel signal learns its scaling from: { u, rows, got: { lph, t } | null }; rows = what to ask it for that
          */
         const FUEL = ['Fuel consumption', 'Fuel mass flow'];
+        /*
+         * A twin-unit engine (kit/twin_dme.js): 5656 is each unit's own bank ("LOKAL" in the SGBD), so the master's
+         * only counts with the second unit's added; the engine's total (OBD 5E) is taken as it is, and the mass flow
+         * (4521, not known to be the whole engine's) not at all. Half the engine's fuel would teach the fuel signal
+         * a wrong scaling for good (data/signals.json).
+         */
+        const LOCAL_FUEL = ['5656'];
         function dmeFuel() {
             const u = engineUnit();
             if (u.demo) return null;
-            const list = [];
+            const list = [], s2 = slaveUnit();
             (usefulOf(u) || []).forEach((g) => g.items.forEach((ur) => { if (FUEL.indexOf(ur.item.name) >= 0) list.push(ur); }));
             let got = null;
-            list.forEach((ur) => {
-                const row = active(u, ur), r = row && u.res[row.key];
-                if (got || !r || Date.now() - r.t > 1500) return;
-                const v = usefulOne(u, ur, row);
-                if (typeof v.n === 'number') got = { lph: v.u === 'kg/h' ? v.n / 0.745 : v.n, t: r.t };        // petrol: 0.745 kg a litre
+            const fresh = (x, row) => { const r = row && x.res[row.key]; return r && Date.now() - r.t <= 1500 ? r : null; };
+            const lph = (x, ur, row) => { const v = usefulOne(x, ur, row); return typeof v.n === 'number' ? (v.u === 'kg/h' ? v.n / 0.745 : v.n) : null; };     // petrol: 0.745 kg a litre
+            // one engine unit or two not known yet (the master's SGBD index not answered): asked, but nothing learned
+            const unsure = !s2 && !twin.known() && !isTwin();
+            if (!s2) {
+                list.forEach((ur) => {
+                    const row = active(u, ur), r = fresh(u, row);
+                    if (got || !r) return;
+                    const v = lph(u, ur, row);
+                    if (v !== null) got = { lph: v, t: r.t };
+                });
+                return { u, rows: list.map((ur) => active(u, ur)).filter(Boolean), got: unsure ? null : got };
+            }
+            const rows = [], more = [];
+            const cons = list.find((ur) => ur.item.name === 'Fuel consumption');
+            const ur2 = ((usefulOf(s2) || []).find((g) => g.items.some((x) => x.item.name === 'Fuel consumption')) || { items: [] })
+                .items.find((x) => x.item.name === 'Fuel consumption');
+            // the first source that can give the whole engine's figure, and only that one is asked
+            (cons ? cons.cands : []).some((row) => {
+                if (!maybe(u, row)) return false;
+                if (LOCAL_FUEL.indexOf(row.key) >= 0) {
+                    // bank 2's figure: the same identifier on the second unit
+                    const row2 = ur2 && ur2.cands.find((x) => x.key === row.key);
+                    if (!row2 || !maybe(s2, row2)) return false;
+                    rows.push(row); more.push(row2);
+                    const r = fresh(u, row), r2 = fresh(s2, row2);
+                    const a = r && lph(u, cons, row), b = r2 && lph(s2, ur2, row2);
+                    if (typeof a === 'number' && typeof b === 'number') got = { lph: a + b, t: Math.min(r.t, r2.t) };
+                    return true;
+                }
+                rows.push(row);
+                const r = fresh(u, row), v = r && lph(u, cons, row);
+                if (typeof v === 'number') got = { lph: v, t: r.t };
+                return true;
             });
-            return { u, rows: list.map((ur) => active(u, ur)).filter(Boolean), got };
+            return { u, rows, got, more: more.length ? { u: s2, rows: more } : null };
         }
         /** something that passes test(value) is shown: on the page on screen or on the home-screen widget */
         function shownBy(test) {
@@ -421,8 +687,8 @@ mgu.run({
         setInterval(() => { try { sigTick(); } catch (e) { if (sigErrs++ % 600 === 0) log.warn('car signals (' + sigErrs + 'x): ' + (e && e.stack || e)); } }, 100);
         function sigTick() {
             const shown = sigShown();
-            if (!shown && !tripsOn()) return;      // the trip computer: subscribed, and the fuel scaling learned, in the background
-            sigStart();
+            if (!shown && !tripsOn()) { if (sigExtra) sigStart(false); return; }   // the trip computer: subscribed, and the fuel scaling learned, in the background
+            sigStart(shown);
             if (shown && sigDemo()) { const t = Date.now(); SIG.demo(sim.sample(t), t, demoSt).forEach((x) => sigFeed(x[0], x[1], x[2], true)); }
             const d = !sigDemo() && flow.last ? dmeFuel() : null;
             if (d && d.got && d.got.t !== learnT) {
@@ -462,10 +728,9 @@ mgu.run({
         /** a car signal as the car sent it (never the demo's), null when none came (or it is older than maxAge) */
         function realValue(id, maxAge) {
             const it = SIG.ITEMS[id];
-            let best = null;
-            SIG.sourcesOf(it).forEach((src) => { const x = sigLast[src.i + ' ' + src.f]; if (x && (!best || x.t > best.x.t)) best = { src, x }; });
+            const best = SIG.pick(it, sigLast);
             if (!best || (maxAge && Date.now() - best.x.t > maxAge)) return null;
-            const v = SIG.value(it, best.src, best.x.v);
+            const v = SIG.value(it, best.s, best.x.v);
             return v && !v.bad ? v : null;
         }
         const engineOn = () => { const r = realValue('running'); return !!r && (r.text === 'running' || r.text === 'starting'); };
@@ -502,6 +767,7 @@ mgu.run({
             const run = realValue('running'), f = tripFuel(now);
             const r = tc.feed(now, { speed: n('speed', 30000), lph: f.lph, src: f.src, running: run && run.text, odo: n('odo'), tank: n('tank') });
             if (r.ended) log.info('trip ended: ' + tripLine(r.ended));
+            if (r.started) driveReset('a new trip');
             if (r.started) log.info('trip started' + (tc.cur.odo0 !== null ? ' at ' + tc.cur.odo0 + ' km' : '') + ', fuel from ' + (f.src || 'nothing yet'));
             if (r.started || r.ended || (tc.ver !== tcSaved && now - tcSavedAt > 60000)) saveTrips();
             if (tc.ver !== tcDrawn && ui.isVisible('MAIN')) { const pg = current(); if (pg.group === 'trips' || pg.group === 'gauges') { tcDrawn = tc.ver; changed(); } }
@@ -517,6 +783,35 @@ mgu.run({
             if (kind === 'avg') { const v = TRIPS.per100(tr.km, tr.l); return v === null ? { text: 'under 1 km', dim: true } : { n: v, u: 'l/100 km' }; }
             const c = tc.cost(tr);
             return c === null ? { text: 'set the fuel price', dim: true } : { n: c, u: currency() };
+        }
+
+        /* ---------- this drive's misfires and knocks (useful.js count, trips.js Counts, issue #327) ---------- */
+        // added up from the engine unit's readings as they come in: only while a page or the widget reads those values,
+        // nothing is asked for them on their own. A drive: the trip computer's trip (a stop to refuel is the same
+        // drive); with the trip computer off, from each time the car is switched on. The Engine page resets them too.
+        const dc = new TRIPS.Counts();
+        const COUNTED = {};                // identifier -> 'rise' / 'onset'
+        USEFUL[0x12].concat(USEFUL.BANK2(4)).forEach((g) => g.items.forEach((it) => { if (it.count) COUNTED[it.c[0]] = it.count; }));
+        const countKey = (u, key) => (u.demo ? 'demo:' : '') + hex(u.addr) + ':' + key;
+        let demoSeed = DEMO.DRIVE;        // the demo car's drive so far, until reset by hand
+        /** an Engine page entry that is one of the totals (or all cylinders' of them) */
+        const isTotal = (ur) => !!ur.item.count || !!(ur.members && ur.members.some((m) => m.item.count));
+        function driveReset(why, byHand) {
+            dc.reset();
+            if (byHand) demoSeed = null;
+            // a gauge of a total: its scale, peak and trace start again
+            [ranges, peaks, traces].forEach((m) => Array.from(m.keys()).forEach((k) => { if (/ this drive/.test(k)) m.delete(k); }));
+            log.info('drive totals reset: ' + why);
+            changed();
+        }
+        /** a reading of the engine unit's (or bank 2's) added to this drive's totals */
+        function countFeed(u, row) {
+            const mode = COUNTED[row.key];
+            if (!mode || (u.addr !== 0x12 && u.addr !== 0x13)) return;
+            const x = (valuesOf(u, row) || [])[0], k = countKey(u, row.key);
+            if (!x || x.why) return;
+            if (u.demo && demoSeed && demoSeed[row.key] && !dc.has(k)) dc.set(k, demoSeed[row.key]);
+            dc.feed(k, mode, mode === 'onset' ? x.raw : x.value);
         }
 
         /* ---------- a gauge's value: a car signal, an engine value, or (a full catalog) any unit's ---------- */
@@ -539,7 +834,8 @@ mgu.run({
             items.set(k, x);
             return x;
         }
-        const itemName = (x) => (x.isSig ? (x.sig ? x.sig.name : x.fav.name || '?') : x.useful ? x.useful.item.name : x.row ? nameOf(x.unit, x.row) : x.fav.name || '?');
+        // (bank 2's values of a twin-unit engine: "Bank 2: ..." where the master has the same name)
+        const itemName = (x) => (x.isSig ? (x.sig ? x.sig.name : x.fav.name || '?') : x.useful ? bankName(x.unit, x.useful.item) : x.row ? nameOf(x.unit, x.row) : x.fav.name || '?');
         /** what a value shows: { text, dim, warn } */
         function itemText(x) {
             if (x.isSig) return x.sig ? sigText(x.sig) : { text: 'not in this version', dim: true };
@@ -549,23 +845,23 @@ mgu.run({
         /** a value's number for a gauge: { n, u, d } or null (nothing now, or not a number) */
         function itemNum(x) {
             if (x.isSig) {
-                const v = x.sig && sigValue(x.sig);
-                return v && typeof v.n === 'number' && !v.raw && !v.bad ? { n: v.n, u: v.u || '', d: x.sig.d == null ? 1 : x.sig.d } : null;
+                const v = x.sig && inUnits(sigValue(x.sig), x.sig, x.sig.d == null ? 1 : x.sig.d);
+                return v && typeof v.n === 'number' && !v.raw && !v.bad ? { n: v.n, u: v.u || '', d: v.d == null ? 1 : v.d } : null;
             }
             if (!x.unit) return null;
             if (x.useful) {
-                const v = usefulRaw(x.unit, x.useful);
-                return typeof v.n === 'number' ? { n: v.n, u: v.u || '', d: x.useful.item.d == null ? 2 : x.useful.item.d } : null;
+                const it = x.useful.item, v = inUnits(usefulRaw(x.unit, x.useful), it, it.d == null ? 2 : it.d);
+                return typeof v.n === 'number' ? { n: v.n, u: v.u || '', d: v.d == null ? 2 : v.d, cyls: v.cyls, names: v.names } : null;
             }
             const vals = x.row && state(x.unit.res[x.row.key]) === 'ok' ? valuesOf(x.unit, x.row) : null, y = vals && vals[x.row.field];
-            return y && !y.why && typeof y.value === 'number' ? { n: y.value, u: x.row.e.f[x.row.field].u || '', d: Number.isInteger(y.value) ? 0 : 2 } : null;
+            return y && !y.why && typeof y.value === 'number' ? inUnits({ n: y.value, u: x.row.e.f[x.row.field].u || '', d: Number.isInteger(y.value) ? 0 : 2 }) : null;
         }
         /** a catalog / standard value's text: { text, dim, warn } */
         function baseValue(u, row) {
             const r = u.res[row.key], s = state(r);
             if (s === 'ok') {
                 const v = valuesOf(u, row), x = v && v[row.field];
-                return { text: v ? ascii(format(x, row.e.f[row.field])) : '?', dim: !!(x && x.why) };
+                return { text: v ? ascii(formatShown(x, row.e.f[row.field])) : '?', dim: !!(x && x.why) };
             }
             if (!obdSupported(u, row)) return { text: u.obd ? 'not supported' : '...', dim: true };
             if (s === 'absent') return { text: 'not in this unit', dim: true };
@@ -579,14 +875,23 @@ mgu.run({
             const sigItem = (it) => ({ key: 'sig:' + it.id, fav: { sig: it.id, name: it.name }, name: it.name, text: () => sigText(it) });
             SIG.GROUPS.forEach((g) => {
                 const list = g.items.filter(sigListed).map(sigItem);
-                if (list.length) out.push({ name: g.items.every((it) => it.tc) ? g.group : 'Car signals: ' + g.group, items: list });
+                if (list.length) out.push({ name: g.items.every((it) => it.tc) ? g.group : translate('Car signals') + ': ' + translate(g.group), items: list });
             });
             const u = engineUnit();
             (usefulOf(u) || []).forEach((g) => out.push({
-                name: 'Engine unit: ' + g.group,
+                name: translate('Engine unit') + ': ' + translate(g.group),
                 items: g.items.map((ur) => ({
-                    key: u.addr + ':useful:' + ur.item.name, name: ur.item.name, text: () => usefulValue(u, ur),
+                    key: u.addr + ':useful:' + ur.item.name, name: bankName(u, ur.item), text: () => usefulValue(u, ur),
                     fav: { addr: u.addr, sgbd: u.sgbd, useful: ur.item.name, c: ur.item.c || ur.item.minus, minus: !!ur.item.minus, u: ur.item.u, name: ur.item.name },
+                })),
+            }));
+            // a twin-unit engine's second unit: bank 2's values (named "Bank 2: ..." on a gauge)
+            const s2 = slaveUnit();
+            (s2 ? usefulOf(s2) || [] : []).forEach((g) => out.push({
+                name: translate('Engine unit') + ', ' + translate('Bank 2') + ': ' + translate(g.group),
+                items: g.items.map((ur) => ({
+                    key: s2.addr + ':useful:' + ur.item.name, name: ur.item.name, text: () => usefulValue(s2, ur),
+                    fav: { addr: s2.addr, sgbd: s2.sgbd, useful: ur.item.name, c: ur.item.c || ur.item.minus, minus: !!ur.item.minus, u: ur.item.u, name: 'Bank 2: ' + ur.item.name },
                 })),
             }));
             // a unit with a full catalog (made here): every value it answered
@@ -637,7 +942,7 @@ mgu.run({
             if (!slot) return { empty: true };
             const x = item(slot.k, slot.fav), v = itemText(x), num = itemNum(x);
             const useful = x.useful ? x.useful.item.name : slot.fav.useful || null;
-            const s = { name: ascii(itemName(x)), text: ascii(v.text), dim: !!v.dim, warn: !!v.warn, n: null, u: ascii(slot.fav.u || ''), d: 0 };
+            const s = { name: ascii(itemName(x)), text: ascii(v.text), dim: !!v.dim, warn: !!v.warn, n: null, u: ascii(shownUnit(slot.fav.u || '')), d: 0 };
             if (!num) { s.sc = SCR.scale(slot.k, useful, s.u, ranges.get(slot.k) || null); return s; }
             const now = Date.now(), n = num.n;
             let r = ranges.get(slot.k), p = peaks.get(slot.k), tr = traces.get(slot.k);
@@ -647,6 +952,7 @@ mgu.run({
             if (!tr) traces.set(slot.k, (tr = { t: 0, pts: [] }));
             if (now - tr.t >= TRACE_MS) { tr.t = now; tr.pts.push(n); if (tr.pts.length > TRACE_N) tr.pts.shift(); }
             s.u = ascii(num.u);
+            if (num.cyls) Object.assign(s, { cyls: num.cyls, names: num.names });
             return Object.assign(s, { n: G.hold('scr|' + slot.k, n, 200), d: num.d, peak: p.v, hist: tr.pts, sc: SCR.scale(slot.k, useful, s.u, r) });
         }
         /** gauge i of screen sc shows choice c ([key, fav] or null: none) */
@@ -679,7 +985,7 @@ mgu.run({
             cursor = i;
             const cur = sc.slots[i] || null;
             openSheet(picker = PICK.valueSheet({
-                title: 'Gauge ' + (i + 1) + ' (' + (SCR.KINDS[SCR.layout(sc.layout).slots[i]] || 'gauge') + ')',
+                title: translate('Gauge') + ' ' + (i + 1) + ' (' + translate(SCR.KINDS[SCR.layout(sc.layout).slots[i]] || 'gauge') + ')',
                 groups: pickGroups, current: cur ? cur.k : null,
                 choose: (c) => setSlot(sc, i, c),
                 layouts: SCR.LAYOUTS, layout: sc.layout, setLayout: (id) => setLayout(sc, id),
@@ -688,14 +994,18 @@ mgu.run({
         }
         /** the fuel price */
         const nudgePrice = (by) => { tc.setPrice(Math.min(999, Math.max(0, tc.price + by))); changed(); };
-        function openPrice() {
-            openSheet(PICK.priceSheet({
-                price: () => tc.price, nudge: nudgePrice, currency,
-                keep: () => { saveTrips(); log.info('fuel price: ' + tc.price.toFixed(2) + ' ' + currency()); buttons(); },
-            }));
-        }
+        const priceSheet = () => PICK.priceSheet({
+            price: () => tc.price, nudge: nudgePrice, currency,
+            keep: () => { saveTrips(); log.info('fuel price: ' + tc.price.toFixed(2) + ' ' + currency()); buttons(); },
+        });
+        function openPrice() { openSheet(priceSheet()); }
+        // also in Settings (#204: the Trips page's button was easy to miss)
+        if (ctx.settingsRow) ctx.settingsRow({ label: 'Fuel price', value: () => (tc.price ? tc.price.toFixed(2) + ' ' + currency() + ' a litre' : 'Not set'), open: priceSheet });
         // a sheet the kit doesn't draw (no renderer that runs the screen): on the page, the knob drives it
         let inline = null, picker = null;
+        // the Signal Hunter tab (a developer tool, Settings > Advanced settings): listening only while it is turned on,
+        // the MAIN screen is visible and a Hunter page is the current one (see hunterSync)
+        const hunterTab = HunterTab.create(ctx, { native });
         const pickerItems = () => (picker ? picker.listed().map((it) => item(it.key, it.fav)) : []);
         function openSheet(sh) {
             sh.onClose = () => { if (picker === sh) picker = null; };
@@ -711,7 +1021,7 @@ mgu.run({
             changed();
         }
 
-        /* ---------- pages: Gauges, Trips, Signals, Engine, Units (and each unit's values) ---------- */
+        /* ---------- pages: Gauges, Trips, Signals, Energy, Engine, Units (and each unit's values) ---------- */
         // scrolls: the kit runs the screen, so each list is one page that scrolls; else paged (render sets it)
         let page = 0, cursor = 0, pagesCache = null, scrolls = false;
         const lists = {};                 // scroll position of a list: key -> { y, max }
@@ -719,7 +1029,8 @@ mgu.run({
         const scrollOf = (pg) => lists[listKey(pg)] || (lists[listKey(pg)] = { y: 0, max: 0 });
         function pages() {
             const eu = engineUnit();
-            const v = [layoutVer, SIGU.ver, scrVer, tripsOn(), scrolls, eu.ver, units.map((u) => u.ver).join(',')].join(':');
+            const s2 = slaveUnit();
+            const v = [layoutVer, SIGU.ver, scrVer, tripsOn(), scrolls, eu.ver, s2 ? s2.ver : '-', units.map((u) => u.ver).join(','), hunterTab.on()].join(':');
             if (pagesCache && pagesCache.v === v) return pagesCache.list;
             const list = [], n = (rows) => (scrolls ? 1 : Math.max(1, Math.ceil(rows / ROWS)));
             const ns = screens.length + (screens.length < SCR.MAX_SCREENS ? 1 : 0);
@@ -730,18 +1041,22 @@ mgu.run({
             for (let p = 0; p < sn; p++) list.push({ group: 'signals', unit: SIGU, p, n: sn });
             const en = n(engineView().length);
             for (let p = 0; p < en; p++) list.push({ group: 'engine', unit: eu, p, n: en });
+            const xn = n(energyView().length);
+            for (let p = 0; p < xn; p++) list.push({ group: 'energy', p, n: xn });
             list.push({ group: 'units', unit: null, p: 0, n: 1 });
             units.forEach((u) => {
                 const un = n(view(u).length);
                 for (let p = 0; p < un; p++) list.push({ group: 'units', unit: u, p, n: un });
             });
+            if (hunterTab.on()) for (let p = 0; p < 5; p++) list.push({ group: 'hunter', p, n: 5 });
             pagesCache = { v, list };
             return list;
         }
         const current = () => { const l = pages(); page = Math.max(0, Math.min(page, l.length - 1)); return l[page]; };
         /** a list page's rows: the whole list where it scrolls, else this page's */
         function listRows(pg) {
-            const all = pg.group === 'signals' ? sigView() : pg.group === 'engine' ? engineView() : pg.unit ? view(pg.unit) : [];
+            const all = pg.group === 'signals' ? sigView() : pg.group === 'energy' ? energyView()
+                : pg.group === 'engine' ? engineView() : pg.unit ? view(pg.unit) : [];
             return scrolls ? all : all.slice(pg.p * ROWS, pg.p * ROWS + ROWS);
         }
         /** the rows of a list in sight now (what is read): where it scrolls, those in the window */
@@ -773,6 +1088,7 @@ mgu.run({
             readCount++;
             if (state(prev) !== state(r)) u.ver++;
             u.res[row.key] = r;
+            if (r.ok) countFeed(u, row);
             changed();
         }
         const valuesOf = (u, row) => {
@@ -852,12 +1168,17 @@ mgu.run({
             // what is shown: [unit, rows to ask] (a screen, the widget: each value from its own unit; a list: its rows in sight)
             const rowAsks = (u, r) => (r.header || r.sig ? [] : r.useful ? usefulRows(u, r.useful) : [r]);
             const shown = its.length ? its.filter((x) => x.unit).map((x) => [x.unit, x.useful ? usefulRows(x.unit, x.useful) : x.row ? [x.row] : []])
-                : pg && pg.unit && !pg.unit.sig ? shownRows(pg).map((r) => [pg.unit, rowAsks(pg.unit, r)]) : [];
+                : pg && pg.group === 'energy' ? shownRows(pg).filter((r) => r.unit).map((r) => [r.unit, rowAsks(r.unit, r)])
+                    : pg && pg.unit && !pg.unit.sig ? shownRows(pg).map((r) => [r.unit || pg.unit, rowAsks(r.unit || pg.unit, r)]) : [];
             // the fuel signal's l/h shown but its scaling not learned yet, or the trip computer needing a fuel figure:
             // the engine unit's figures alongside (for the trip computer each once a second)
             if (!flow.k && !sigDemo()) {
                 const want = flow.last && fuelShown() ? -1 : tripsNeedDme() ? 1000 : 0;
-                if (want) { const d = dmeFuel(); if (d && d.rows.length) shown.push([d.u, d.rows, want > 0 ? want : 0]); }
+                if (want) {
+                    const d = dmeFuel();
+                    if (d && d.rows.length) shown.push([d.u, d.rows, want > 0 ? want : 0]);
+                    if (d && d.more) shown.push([d.more.u, d.more.rows, want > 0 ? want : 0]);
+                }
             }
             const todo = [], seen = {}, age = fg ? 100 : 500;
             shown.forEach(([u, rows, every]) => {
@@ -987,7 +1308,7 @@ mgu.run({
                 demoUnits = demo;
                 units.forEach((u) => { u.silent = false; log.info('unit ' + hex(u.addr) + ': SGBD index ' + (u.index || 'none') + ' -> ' + (u.variant || 'unknown type') + (u.sgbd ? ', catalog ' + u.sgbd + (u.closest ? ' (closest)' : '') + (catalog(u.sgbd).builtin ? ' (built in)' : '') : '')); });
                 try { fs.writeFileSync(UNITS_FILE, JSON.stringify({ at: Date.now(), demo, units: units.map((u) => ({ addr: u.addr, index: u.index, variant: u.variant })) })); } catch (e) { log.warn('save units: ' + e); }
-                msg = units.length ? units.length + ' control units answered' : 'No control unit answered - ignition on?';
+                msg = units.length ? units.length + ' ' + plural(units.length, 'control units answered', 'control units answered') : 'No control unit answered - ignition on?';
                 phase = 'done';
             } catch (e) {
                 log.warn('scan units: ' + e);
@@ -1013,9 +1334,10 @@ mgu.run({
         function move(d) {
             if (inline) { inline.move(d); changed(); return; }
             const pg = current();
+            if (pg.group === 'hunter') { hunterTab.move(pg.p, d > 0 ? 1 : -1); changed(); return; }
             if (pg.screen) { cursor = Math.max(0, Math.min(SCR.layout(pg.screen.layout).slots.length - 1, cursor + d)); changed(); return; }
             if (pg.group === 'units' && !pg.unit) { cursor = Math.max(0, Math.min(units.length - 1, cursor + d)); changed(); return; }
-            if (!pg.unit && pg.group !== 'trips') return;
+            if (!pg.unit && pg.group !== 'trips' && pg.group !== 'energy') return;
             if (pg.group === 'trips') { turnPage(d > 0 ? 1 : -1); return; }
             // a list: row by row, on into the group's next / previous page
             const l = pages(), same = (x) => x.group === pg.group && x.unit === pg.unit;
@@ -1028,9 +1350,12 @@ mgu.run({
         function press() {
             if (inline) { inlineDone(inline.press()); return; }
             const pg = current();
+            if (pg.group === 'hunter') { hunterTab.press(pg.p); changed(); return; }
             if (pg.screen) { openGauge(cursor); return; }                                          // a gauge: choose its value
             if (pg.group === 'units' && !pg.unit) { if (units[cursor]) goUnit(units[cursor]); return; }
             if (pg.group === 'trips' && pg.p === 1) openPrice();
+            // on one of this drive's totals: they start again
+            if (pg.group === 'engine') { const r = listRows(pg)[cursor]; if (r && r.useful && isTotal(r.useful)) driveReset('by hand', true); }
         }
         function push(dir) {
             if (inline) { if (dir === 'W') inlineDone(inline.back()); return; }
@@ -1069,9 +1394,16 @@ mgu.run({
 
         /* ---------- the bar's buttons (where the kit runs the screen, the page has them instead) ---------- */
         const readAll = (u) => { if (sweep && sweep.u === u) endSweep('stopped'); else startSweep(u); buttons(); };
+        /** The Signal Hunter listens only while MAIN shows a Hunter page: called on every page change and on visibility. */
+        function hunterSync() {
+            let shown = false;
+            try { shown = !!(ui.isVisible && ui.isVisible('MAIN')) && current().group === 'hunter'; } catch (e) { shown = false; }
+            hunterTab.sync(shown);
+        }
         function buttons() {
             const pg = current();
-            ui.text('BTN_ACTION', inline ? 'Done' : pg.screen ? 'Layout: ' + SCR.layout(pg.screen.layout).name
+            hunterSync();
+            ui.text('BTN_ACTION', inline ? 'Done' : pg.group === 'hunter' ? hunterTab.actionLabel(pg.p) : pg.screen ? 'Layout: ' + SCR.layout(pg.screen.layout).name
                 : pg.group === 'trips' ? (tc.price ? 'Fuel price: ' + tc.price.toFixed(2) + ' ' + currency() : 'Set the fuel price')
                     : pg.group === 'units' && pg.unit ? (sweep && sweep.u === pg.unit ? 'Stop reading' : 'Read all') : busy ? 'Scanning...' : 'Scan units');
             ui.text('BTN_BROWSE', browsing ? 'Stop browsing' : 'Browse');
@@ -1079,6 +1411,7 @@ mgu.run({
         ui.onClick('BTN_ACTION', () => {
             const pg = current();
             if (inline) { inlineDone(inline.back()); return; }
+            if (pg.group === 'hunter') { hunterTab.action(pg.p); buttons(); changed(); return; }
             if (pg.screen) { setLayout(pg.screen, SCR.nextLayout(pg.screen.layout)); return; }        // the next layout; its values stay (by position)
             if (pg.group === 'trips') { openPrice(); return; }
             if (pg.group === 'units' && pg.unit) { readAll(pg.unit); return; }
@@ -1097,7 +1430,7 @@ mgu.run({
             const p = G.panel(cv, t, 24, 52, 1552, 460, 'Control units');
             let bx = 42 + cv.textWidth('Control units', 26, { font: 'bold' }) + 28;
             bx += G.button(cv, t, bx, 62, 0, 38, busy ? 'Scanning...' : 'Scan units', scanUnits, { key: 'scan', busy, primary: !units.length }) + 12;
-            const note = browseNote('knob: choose  ·  press: open') || msg || (units.length ? units.length + ' answered' : '');
+            const note = browseNote('knob: choose  ·  press: open') || msg || (units.length ? units.length + ' ' + plural(units.length, 'answered', 'answered') : '');
             if (busy) {
                 const w = 300, x = 1552 - w, f = (Date.now() / 1200) % 1;
                 cv.roundRect(x, 71, w, 8, 4, t.track);
@@ -1134,7 +1467,7 @@ mgu.run({
             let note = u.msg, progress = null;
             if (sweep && sweep.u === u) { progress = sweep.i / sweep.rows.length; note = 'Reading ' + sweep.i + ' / ' + sweep.rows.length; } else if (!note) {
                 const ok = all.filter((r) => state(u.res[r.key]) === 'ok').length;
-                note = (scrolls ? '' : (pg.p * ROWS + 1) + '-' + Math.min(all.length, pg.p * ROWS + ROWS) + ' of ' + all.length + '  ·  ') + ok + ' of ' + all.length + ' read';
+                note = (scrolls ? '' : (pg.p * ROWS + 1) + '-' + Math.min(all.length, pg.p * ROWS + ROWS) + ' ' + translate('of') + ' ' + all.length + '  ·  ') + ok + ' ' + translate('of') + ' ' + all.length + ' ' + translate('read');
                 if (details() && c) note += '  ·  catalog ' + c.sgbd + (c.builtin ? ' (built in)' : '') + (u.closest ? ', the closest' : '');
                 if (u.silent) note += '  ·  not answering';
             }
@@ -1155,14 +1488,18 @@ mgu.run({
         function drawEngine(cv, t, pg) {
             const u = engineUnit(), all = engineView(), rows = listRows(pg);
             const items = all.filter((r) => !r.header);
-            const ok = items.filter((r) => (r.useful ? usefulRows(u, r.useful).every((x) => state(u.res[x.key]) === 'ok') : state(u.res[r.key]) === 'ok')).length;
-            const note = browseNote('knob: scroll  ·  push up / down: page') || (u.silent ? 'The engine unit isn\'t answering (ignition on?)'
-                : (scrolls || items.length <= ROWS ? '' : 'page ' + (pg.p + 1) + ' of ' + pg.n + '  ·  ') + ok + ' of ' + items.length + ' values read');
+            const ok = items.filter((r) => { const x = r.unit || u; return r.useful ? usefulRows(x, r.useful).every((y) => state(x.res[y.key]) === 'ok') : state(x.res[r.key]) === 'ok'; }).length;
+            const counts = items.some((r) => r.useful && isTotal(r.useful));
+            const note = browseNote('knob: scroll  ·  push up / down: page' + (counts ? '  ·  press on a "this drive" total: reset' : '')) || (u.silent ? 'The engine unit isn\'t answering (ignition on?)'
+                : (scrolls || items.length <= ROWS ? '' : translate('page') + ' ' + (pg.p + 1) + ' ' + translate('of') + ' ' + pg.n + '  ·  ') + ok + ' ' + translate('of') + ' ' + items.length + ' ' + translate('values read'));
             gliding = PAGES.listPanel(cv, t, G, fit, {
                 title: 'Engine', note, noteColor: u.silent ? t.warn : null, details: details(),
+                buttons: counts ? [{ label: 'Reset drive totals', run: () => driveReset('by hand', true), key: 'drivereset' }] : null,
                 rows: rows.map((row) => {
                     if (row.header) return row;
-                    if (row.useful) { const v = usefulValue(u, row.useful); return { name: row.useful.item.name, source: usefulSource(u, row.useful), text: v.text, dim: v.dim, warn: v.warn }; }
+                    const ru = row.unit || u;
+                    // (bank 2's rows are under their own headers: their names as they are)
+                    if (row.useful) { const v = usefulValue(ru, row.useful); return { name: row.unit ? row.useful.item.name : bankName(u, row.useful.item), source: (row.unit ? '13:' : '') + usefulSource(ru, row.useful), text: v.text, dim: v.dim, warn: v.warn }; }
                     const v = baseValue(u, row);
                     return { name: nameOf(u, row), source: sourceOf(row), text: v.text, dim: v.dim, warn: v.warn };
                 }),
@@ -1171,11 +1508,31 @@ mgu.run({
             }) || gliding;
         }
 
+        function drawEnergy(cv, t, pg) {
+            const all = energyView(), rows = listRows(pg);
+            const items = all.filter((r) => r.useful);
+            const ok = items.filter((r) => usefulRows(r.unit, r.useful).every((x) => state(r.unit.res[x.key]) === 'ok')).length;
+            const note = browseNote('knob: scroll  ·  push up / down: page')
+                || (scrolls || items.length <= ROWS ? '' : translate('page') + ' ' + (pg.p + 1) + ' ' + translate('of') + ' ' + pg.n + '  ·  ')
+                    + ok + ' ' + translate('of') + ' ' + items.length + ' ' + translate('values read');
+            gliding = PAGES.listPanel(cv, t, G, fit, {
+                title: 'Energy', note, details: details(),
+                rows: rows.map((row) => {
+                    if (row.header) return row;
+                    if (row.note) return { name: row.name, text: row.text, dim: true };
+                    const v = usefulValue(row.unit, row.useful);
+                    return { name: row.useful.item.name, source: usefulSource(row.unit, row.useful), text: v.text, dim: v.dim, warn: v.warn };
+                }),
+                scroll: scrolls ? scrollOf(pg) : null, key: listKey(pg), cursor: browsing ? cursor : -1,
+                empty: 'No battery or converter values are available',
+            }) || gliding;
+        }
+
         function drawSignals(cv, t, pg) {
             const all = sigView(), items = all.filter((r) => r.sig), rows = listRows(pg);
             const n = items.filter((r) => { const v = sigValue(r.sig); return v && !v.bad; }).length;
             const note = browseNote('knob: scroll  ·  push up / down: page') || (!sigSubs && !sigDemo() ? 'connecting...'
-                : (scrolls ? '' : 'page ' + (pg.p + 1) + ' of ' + pg.n + '  ·  ') + n + ' of ' + items.length + ' with a value');
+                : (scrolls ? '' : translate('page') + ' ' + (pg.p + 1) + ' ' + translate('of') + ' ' + pg.n + '  ·  ') + n + ' ' + translate('of') + ' ' + items.length + ' ' + translate('with a value'));
             gliding = PAGES.listPanel(cv, t, G, fit, {
                 title: 'Car signals', note, details: details(),
                 rows: rows.map((row) => {
@@ -1190,10 +1547,18 @@ mgu.run({
 
         /** Trips: page 1 this trip (or the last) and the last 5, page 2 the totals and the fuel price */
         const f1 = (x) => (x === null || x === undefined ? '--' : x.toFixed(1)), f2 = (x) => (x === null || x === undefined ? '--' : x.toFixed(2));
-        function titleButtons(cv, t, title, list) {
+        /** buttons right of a panel's title; y: the panel's top (each panel's own row, not the first one's) */
+        function titleButtons(cv, t, title, list, y) {
             let bx = 42 + cv.textWidth(title, 26, { font: 'bold' }) + 28;
-            list.forEach((b) => { bx += G.button(cv, t, bx, 62, 0, 38, b.label, b.run, b) + 12; });
+            const by = (y === undefined ? 52 : y) + 10;
+            list.forEach((b) => { bx += G.button(cv, t, bx, by, 0, 38, b.label, b.run, b) + 12; });
         }
+        /** a trip computer readout ({ value, unit, decimals } in the car's units) in the shown unit */
+        const readoutIn = (c) => {
+            if (typeof c.value !== 'number') return c.unit ? Object.assign({}, c, { unit: shownUnit(c.unit) }) : c;
+            const v = U.shown({ n: c.value, u: c.unit, d: c.decimals });
+            return Object.assign({}, c, { value: v.n, unit: v.u, decimals: v.d });
+        };
         function drawTrips(cv, t, pg) {
             const now = Date.now(), cur = tc.cur, last = tc.trips[tc.trips.length - 1], tr = cur || last, cu = currency();
             if (pg.p === 1) { drawTotals(cv, t, now, cu); return; }
@@ -1210,10 +1575,10 @@ mgu.run({
                     { label: 'Cost', value: cost, unit: cost === null ? '' : cu, decimals: 2 },
                     { label: 'Time', text: dur(time), unit: 'h' },
                     { label: 'Average speed', value: time > 60000 ? tr.km / (time / 3600000) : null, unit: 'km/h', decimals: 0 },
-                ].forEach((c, i) => G.readout(cv, t, 48 + i * 254, 108, Object.assign({ size: 54, labelSize: 18 }, c)));
-                const notes = ['standing ' + f2(tr.lIdle) + ' l', 'top speed ' + Math.round(tr.vmax) + ' km/h'];
-                if (tr.odo0 !== null) notes.push('odometer ' + tr.odo0 + ' - ' + tr.odo1 + ' km');
-                if (tr.tank0 !== null) notes.push('tank ' + tr.tank0 + ' - ' + tr.tank1 + ' l');
+                ].map(readoutIn).forEach((c, i) => G.readout(cv, t, 48 + i * 254, 108, Object.assign({ size: 54, labelSize: 18 }, c)));
+                const notes = ['standing ' + unitText(tr.lIdle, 'l', 2), 'top speed ' + unitText(tr.vmax, 'km/h', 0)];
+                if (tr.odo0 !== null) notes.push('odometer ' + unitText(tr.odo0, 'km', 0) + ' - ' + unitText(tr.odo1, 'km', 0));
+                if (tr.tank0 !== null) notes.push('tank ' + unitText(tr.tank0, 'l', 0) + ' - ' + unitText(tr.tank1, 'l', 0));
                 if (details()) {
                     const src = cur ? Object.keys(cur.src) : (tr.src || '').split('+').filter(Boolean);
                     notes.push(src.length ? 'fuel from the ' + src.map((x) => (x === 'signal' ? 'car signal' : x)).join(' and ') : 'no fuel figure yet');
@@ -1238,7 +1603,8 @@ mgu.run({
             const cur = tc.cur, row = (name, x) => {
                 if (!x || !x.n) return [name, '0', '--', '--', '--', '--'];
                 const avg = TRIPS.per100(x.km, x.l);
-                return [name, String(x.n), f1(x.km) + ' km', f2(x.l) + ' l', avg === null ? '--' : f1(avg), x.cost === null ? '--' : f2(x.cost) + ' ' + cu];
+                return [name, String(x.n), unitText(x.km, 'km', 1), unitText(x.l, 'l', 2), avg === null ? '--' : U.shown({ n: avg, u: 'l/100 km', d: 1 }).n.toFixed(1),
+                    x.cost === null ? '--' : f2(x.cost) + ' ' + cu];
             };
             const rows = [
                 row('This trip', cur ? { n: 1, km: cur.km, l: cur.l, cost: tc.cost(cur) } : null),
@@ -1249,9 +1615,9 @@ mgu.run({
                 row('All recorded' + (tc.all.since ? ' (since ' + day(tc.all.since) + ' ' + new Date(tc.all.since).getFullYear() + ')' : ''), tc.total('all', now)),
             ];
             G.table(cv, t, 48, 108, 1504, [{ label: '', w: 470 }, { label: 'Trips', w: 130, align: 'right' }, { label: 'Distance', w: 220, align: 'right' },
-                { label: 'Fuel', w: 200, align: 'right' }, { label: 'l/100 km', w: 200, align: 'right' }, { label: 'Cost', w: 284, align: 'right' }], rows, { rowH: 36, size: 24 });
+                { label: 'Fuel', w: 200, align: 'right' }, { label: shownUnit('l/100 km'), w: 200, align: 'right' }, { label: 'Cost', w: 284, align: 'right' }], rows, { rowH: 36, size: 24 });
             G.panel(cv, t, 24, 364, 1552, 148, 'Fuel price');
-            titleButtons(cv, t, 'Fuel price', [{ label: 'Change', run: openPrice, key: 'price' }]);
+            titleButtons(cv, t, 'Fuel price', [{ label: 'Change', run: openPrice, key: 'price' }], 364);
             G.readout(cv, t, 48, 414, { text: tc.price ? tc.price.toFixed(2) : 'not set', unit: tc.price ? cu + ' a litre' : '', size: 56 });
             const tx = 560;
             cv.text((cv.own ? 'Change it with the knob or the buttons.' : 'The Fuel price button, then the knob.') + ' This trip, and trips that had no price, follow it; the others keep theirs.', tx, 426, 20, t.dim);
@@ -1271,9 +1637,11 @@ mgu.run({
         let drawn = -1, btnPage = null, tabKeys = [];
         const groupOf = (x) => x.group;
         /** the next (d 1) or previous (-1) page of the group shown, round (Units: its unit's pages) */
+        // the header tab a page is under: Energy's pages follow the Engine's
+        const tabOf = (g) => (g === 'energy' ? 'engine' : g);
         function turnPage(d) {
             const l = pages(), pg = current(), idx = [];
-            l.forEach((x, j) => { if (x.group === pg.group && (pg.group !== 'units' || x.unit === pg.unit)) idx.push(j); });
+            l.forEach((x, j) => { if (tabOf(x.group) === tabOf(pg.group) && (pg.group !== 'units' || x.unit === pg.unit)) idx.push(j); });
             if (idx.length < 2) return;
             page = idx[(idx.indexOf(page) + d + idx.length) % idx.length]; cursor = 0;
             buttons(); changed();
@@ -1283,7 +1651,7 @@ mgu.run({
             const key = tabKeys[i], pg = current(), l = pages();
             if (!key) return;
             dropInline();
-            if (pg.group === key && !fromKnob) {
+            if (tabOf(pg.group) === key && !fromKnob) {
                 if (key === 'units' && pg.unit) { page = l.findIndex((x) => x.group === 'units' && !x.unit); cursor = 0; buttons(); changed(); return; }
                 turnPage(1); return;
             }
@@ -1294,7 +1662,7 @@ mgu.run({
         // a finger dragged on a list or the controller turned on it (cv.scroll): the list moves
         if (ctx.onScroll) ctx.onScroll((dy) => {
             const pg = current();
-            if (!pg.unit) return false;
+            if (!pg.unit && pg.group !== 'energy') return false;
             const s = scrollOf(pg), y = G.clamp(s.y + dy, 0, s.max), moved = y !== s.y;
             s.y = y;
             if (moved) changed();
@@ -1304,7 +1672,7 @@ mgu.run({
         async function render(force) {
             // a screen of your own every frame (its gauges glide), the rest when something changed (busy: the scan's moving bar)
             const pg0 = current();
-            if (!force && drawn === version && !busy && !gliding && !pg0.screen && !(sweep && pg0.unit === sweep.u)) return;
+            if (!force && drawn === version && !busy && !gliding && !pg0.screen && !(pg0.group === 'hunter' && hunterTab.animated(pg0.p)) && !(sweep && pg0.unit === sweep.u)) return;
             drawn = version;
             gliding = false;
             const t = ctx.theme();
@@ -1322,19 +1690,24 @@ mgu.run({
             else if (pg.screen) drawScreen(cv, t, pg);
             else if (pg.group === 'trips') drawTrips(cv, t, pg);
             else if (pg.group === 'signals') drawSignals(cv, t, pg);
+            else if (pg.group === 'energy') drawEnergy(cv, t, pg);
             else if (pg.group === 'engine') drawEngine(cv, t, pg);
+            else if (pg.group === 'hunter') hunterTab.draw(cv, t, pg.p);
             else if (pg.unit) drawUnit(cv, t, pg);
             else drawUnits(cv, t);
             const pp = (x) => (x.n > 1 ? ' ' + (x.p + 1) + '/' + x.n : '');
+            const ppTab = (x) => { const l = pages().filter((y) => tabOf(y.group) === tabOf(x.group)); return l.length > 1 ? ' ' + (l.indexOf(x) + 1) + '/' + l.length : ''; };
             // [this page's tab?, label, key]
             const tabs = [[pg.group === 'gauges', pg.screen ? (pg.blank ? 'New screen' : 'Gauges' + pp(pg)) : 'Gauges', 'gauges']];
             if (tripsOn()) tabs.push([pg.group === 'trips', 'Trips', 'trips']);
             tabs.push([pg.group === 'signals', 'Signals' + (pg.group === 'signals' ? pp(pg) : ''), 'signals'],
-                [pg.group === 'engine', 'Engine' + (pg.group === 'engine' ? pp(pg) : ''), 'engine'],
+                [tabOf(pg.group) === 'engine', 'Engine' + (tabOf(pg.group) === 'engine' ? ppTab(pg) : ''), 'engine'],
                 [pg.group === 'units', pg.group === 'units' && pg.unit ? ECU[pg.unit.addr] ? ECU[pg.unit.addr].split(' ')[0] + pp(pg) : 'Unit' + pp(pg) : 'Units', 'units']);
+            if (hunterTab.on()) tabs.push([pg.group === 'hunter', 'Hunter' + (pg.group === 'hunter' ? pp(pg) : ''), 'hunter']);
             tabKeys = tabs.map((x) => x[2]);
             const isDemo = (x) => (x.isSig ? !(x.sig && x.sig.tc) && sigDemo() : !!(x.unit && x.unit.demo));      // the trip computer's: always the car's
-            const demoNow = pg.group === 'trips' ? false : pg.screen ? screenItems(pg.screen).some(isDemo) : pg.group === 'signals' ? sigDemo()
+            const demoNow = pg.group === 'trips' ? false : pg.group === 'hunter' ? hunterTab.demo() : pg.screen ? screenItems(pg.screen).some(isDemo) : pg.group === 'signals' ? sigDemo()
+                : pg.group === 'energy' ? energyView().some((r) => r.unit && r.unit.demo)
                 : pg.unit ? !!pg.unit.demo : demoUnits || (!units.length && useDemo());
             G.frame(cv, t, tabs.map((x) => x[1]), Math.max(0, tabs.findIndex((x) => x[0])),
                 [demoNow && { text: 'DEMO' }, browsing && { text: 'KNOB', color: 'accent' }]);
@@ -1358,7 +1731,8 @@ mgu.run({
                 TimeElapsed: [on ? line(list[2]) : '', 'Text'],
                 TimeRemaining: [on ? line(list[3]) : '', 'Text'],
                 ProgressbarVisible: [on && frac !== null, 'Bool'],
-                Progress: [on && frac !== null ? Math.round(frac * 100) : 0, 'Float'],
+                // the layout's progress bar takes a share 0..1 (a percentage showed it full at any value)
+                Progress: [on && frac !== null ? Math.round(frac * 100) / 100 : 0, 'Float'],
             };
             const prev = wtext[inst.spawnId] || (wtext[inst.spawnId] = {});
             Object.keys(cells).forEach((k) => {
@@ -1376,7 +1750,7 @@ mgu.run({
             widgetCells(inst, sc);
             if (!inst.big) return null;
             const sw = ctx.spec.startWidget || {}, [w, h] = sw.size || [384, 256], key = w + 'x' + h;
-            const rec = (wrec[key] || (wrec[key] = new Recorder(w, h))).reset(), t = ctx.theme();
+            const scale = sw.scale || 1, rec = (wrec[key] || (wrec[key] = new Recorder(w, h, { textScale: scale }))).reset(), t = ctx.theme();
             const box = SCR.widgetBox(w, h, sw.safe, settings.get('widgetFit'));      // clear of the edges the HMI crops and fades
             if (sc) SCR.draw(rec, t, G, SCR.layout(sc.layout), slotsOf(sc).map(slotData), box, true, -1, fit);
             else {
@@ -1384,9 +1758,9 @@ mgu.run({
                 rec.text('Live Data', cx, cy - 6, 30, t.text, { align: 'center', font: 'bold' });
                 rec.text(fit(rec, screens.length ? 'No Gauges ' + settings.get('widget') + ' (Settings)' : 'Make a screen in the app first', 16, box.w), cx, cy + 24, 16, t.text, { align: 'center' });
             }
-            const cv = (wcan[key] || (wcan[key] = new Canvas(w, h))).clear([0, 0, 0, 0]);
+            const cv = (wcan[key] || (wcan[key] = new ScaledCanvas(w, h, scale))).clear([0, 0, 0, 0]);
             play(rec.words(), cv);
-            return cv;
+            return cv.canvas;
         }
         if (ctx.widget) {
             ctx.widget.loop(() => settings.get('widgetFps') || 8, renderWidget);
@@ -1408,11 +1782,16 @@ mgu.run({
         const redraw = () => { changed(); setTimeout(changed, 600); };
         ui.onVisible((name, on) => {
             if (name !== 'MAIN') return;
-            if (on) { maybeAuto(); redraw(); buttons(); } else { link.cancel(); browse(false); }
+            if (on) { maybeAuto(); redraw(); buttons(); } else { link.cancel(); browse(false); hunterSync(); }
         });
         if (ui.onFocus) ui.onFocus((name, on) => { if (name === 'MAIN' && on) redraw(); });
         if (ui.isVisible('MAIN')) maybeAuto();
-        settings.onChange(() => relayout());
+        settings.onChange((key) => {
+            // the ranges, peaks and traces so far are in the unit shown before
+            if (UNITS.KEYS.indexOf(key) >= 0) { ranges.clear(); peaks.clear(); traces.clear(); }
+            if (key === 'hunter' || key === 'advanced') { pagesCache = null; hunterSync(); }
+            relayout();
+        });
         buttons();
         render(true).then(() => log.info('first frame done')).catch((e) => log.warn('first render: ' + e));
     },

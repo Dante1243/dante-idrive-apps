@@ -2,11 +2,24 @@
   "id": "live_data",
   "title": "Live Data",
   "description": "Read-only live values from the car and its control units, a trip computer with fuel cost, and gauge screens of your own, one of them as the home-screen widget",
-  "version": "1.0.1",
-  "vendor": "dante",
+  "texts": {
+    "zh-CN": {
+      "title": "实时数据",
+      "description": "只读查看车辆和控制单元实时数据，提供带燃油费用的行程电脑、自定义仪表页面和主屏幕小组件。"
+    }
+  },
+  "version": "1.2.20",
+  "vendor": "custom",
   "loggingId": "OA9D",
   "iconGlyph": "gauge",
+  "mguHmi": ["ID7", "ID8"],
+  "requires": { "idrive7-renderd": "2.1.18", "mgu-inputgate": "1.1.0" },
   "signals": {
+    "de.bmw.infotainment.vehicle.Vehicle": {
+      "_optional": "the car's pressure unit: boost and tyre pressures come in it",
+      "statusNewCurrentUnitsStatusExt": "rs",
+      "statusDayNightChangeOver": "rs"
+    },
     "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
       "_instances": "SystemFunctionsInternalTasuInst1",
       "_methods": [
@@ -17,7 +30,8 @@
       ]
     },
     "de.bmw.infotainment.controlelements.FrontCCU": {
-      "statusRotaryEncoderState": "rs"
+      "statusRotaryEncoderState": "rs",
+      "statusPushButtonsState": "rs"
     },
     "de.bmw.infotainment.vehicle.CDS": {
       "statusEngineSpeed2": "rs",
@@ -47,7 +61,8 @@
     "de.bmw.infotainment.KombiIF": {
       "statusRangeTankStatus": "rs",
       "statusBordcomputerAverage": "rs",
-      "statusBordcomputerTravelData": "rs"
+      "statusBordcomputerTravelData": "rs",
+      "statusDisplayElectricalPowerDistribution": "rs"
     },
     "de.bmw.infrastructure.VehicleInformation": {
       "Range": "s",
@@ -57,22 +72,28 @@
     "de.bmw.infotainment.vehicle.Vehicle2": {
       "statusCarSpeed2": "rs",
       "statusOilDipstick2": "rs",
-      "statusVehicleMass": "rs"
+      "statusVehicleMass": "rs",
+      "highVoltageStorageInfoToExternal": "s",
+      "statusLightStatus": "rs",
+      "statusVehiclePartType": "rs"
     },
     "de.bmw.chassis.SteeringAngle": {
       "ActualSteeringAngleDriver": "s",
       "actualSteeringAngleDriverNoCRC": "s"
     },
     "de.bmw.infrastructure.EnvironmentalInformation": {
-      "ExteriorTemperature": "s"
+      "ExteriorTemperature": "s",
+      "UnitBN2020": "rs"
     },
     "de.bmw.infotainment.vehicle.TPMS": {
       "statusTyrePressure": "rs",
       "statusTyreTemperature": "rs",
       "statusTargetTyrePressure": "rs"
     },
+    "de.bmw.infotainment.displaydataserver.DisplayDataServer": {"_optional": "the cluster's display data: its gear (a G8x manual's, issue #301)", "functionalLibraryData": "rs"},
+    "de.bmw.infotainment.displaydata.DisplayDataServer2": {"_optional": "the cluster's display data: its gear, raw (issue #301)", "functionalLibraryData": "rs"},
     "de.bmw.powertrain.Powertrain": {
-      "ActualValueRPMWheel": "s"
+      "ActualValueRPMWheel": "s", "dataDisplayGearboxSecure": "s"
     },
     "de.bmw.chassis.VehicleModel": {
       "LaneSlope": "s",
@@ -80,6 +101,90 @@
     },
     "de.bmw.chassis.VehicleStabilizationManagement": {
       "StabilizationManagement": "s"
+    },
+    "de.bmw.body.DoorsWindowsRoofMirrors": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "CentralLockingSystemAndPanelStatus": "s"
+    },
+    "de.bmw.body.Light": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "StatusFunctionsIndicators": "s"
+    },
+    "de.bmw.body.steeringwheelcomfort.SteeringWheelClimate": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "heatingState": "rs"
+    },
+    "de.bmw.infotainment.KombiInterface_2": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "cbsDataSBA": "rs",
+      "cbsDataServiceList": "rs",
+      "ccList": "rs",
+      "newCCMessage": "rs"
+    },
+    "de.bmw.infotainment.checkcontrol.CheckControlMaster": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "basicList": "rs"
+    },
+    "de.bmw.infotainment.climate.Climate": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "statusSeatHeatingDR": "rs",
+      "statusSeatHeatingDRR": "rs",
+      "statusSeatHeatingPS": "rs",
+      "statusSeatHeatingPSR": "rs"
+    },
+    "de.bmw.infotainment.climate.Climate2": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "statusACFront": "rs",
+      "statusActualValuePowerACCompressor": "rs",
+      "statusAirConditionDRStatus": "rs"
+    },
+    "de.bmw.infotainment.climate.climatemaster.ClimateMaster": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "statusAirCondAC": "rs",
+      "statusClimateSystemOn": "rs"
+    },
+    "de.bmw.infotainment.connectivity.telephony.ConnectivityAggregator": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "aggregatedCallState": "rs"
+    },
+    "de.bmw.infotainment.drivingexcitement.Efficiencytainment": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "statusPowerRelativRecuperation": "rs"
+    },
+    "de.bmw.infotainment.drivingexcitement.Efficiencytainment2": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "displayPowerDrive": "s",
+      "displayPowerDrive2": "s",
+      "statusBatteryTemperature": "rs",
+      "statusChargeOfBatteryHybrid": "rs",
+      "statusPowerRelativHybrid": "rs"
+    },
+    "de.bmw.infotainment.lsc.LSCDataSink": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "statusHighVoltageStorage": "s"
+    },
+    "de.bmw.infotainment.misc.ComfortFunctionIuK": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "statusAmbientLightInteriorColour": "rs"
+    },
+    "de.bmw.infotainment.misc.MDrive": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "dataDisplayGearbox": "s",
+      "statusMSystem": "rs"
+    },
+    "de.bmw.infotainment.resetlogic.ResetLogic": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "averageConsumption": "rs",
+      "currentConsumption": "rs"
+    },
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "VehicleCondition": "s",
+      "vehicleConditionNoCrc": "s"
+    },
+    "de.bmw.infrastructure.analytics.BasicDataSet": {
+      "_optional": "read-only listening for the Signal Hunter tab (Settings > Advanced): a car without it just shows less",
+      "basicDataSet": "s"
     }
   },
   "screens": [
@@ -112,6 +217,7 @@
     "name": "Live Data",
     "layout": "LT_Table_OnlineApps_DriveRecorderWidget",
     "image": "BackgroundImage1",
+    "scale": 2,
     "size": [
       384,
       256
@@ -160,27 +266,6 @@
           "Everything it lists"
         ]
       ]
-    },
-    {
-      "key": "names",
-      "label": "Names",
-      "type": "choice",
-      "default": "en",
-      "options": [
-        [
-          "en",
-          "English"
-        ],
-        [
-          "de",
-          "German (BMW)"
-        ],
-        [
-          "id",
-          "BMW identifiers"
-        ]
-      ],
-      "hidden": true
     },
     {
       "key": "autoScan",
@@ -251,7 +336,8 @@
         4,
         8,
         12
-      ]
+      ],
+      "when": {"advanced": true}
     },
     {
       "key": "trips",
@@ -272,6 +358,10 @@
         [
           "USD",
           "USD"
+        ],
+        [
+          "CAD",
+          "CAD"
         ],
         [
           "GBP",
@@ -308,6 +398,174 @@
         [
           "UAH",
           "UAH"
+        ],
+        [
+          "AUD",
+          "AUD"
+        ],
+        [
+          "NZD",
+          "NZD"
+        ],
+        [
+          "JPY",
+          "JPY"
+        ],
+        [
+          "CNY",
+          "CNY"
+        ],
+        [
+          "TRY",
+          "TRY"
+        ],
+        [
+          "RON",
+          "RON"
+        ],
+        [
+          "BGN",
+          "BGN"
+        ],
+        [
+          "ZAR",
+          "ZAR"
+        ],
+        [
+          "MXN",
+          "MXN"
+        ],
+        [
+          "BRL",
+          "BRL"
+        ],
+        [
+          "INR",
+          "INR"
+        ]
+      ]
+    },
+    {
+      "key": "tempUnit",
+      "label": "Temperature unit",
+      "type": "choice",
+      "default": "c",
+      "options": [
+        [
+          "c",
+          "Celsius"
+        ],
+        [
+          "f",
+          "Fahrenheit"
+        ]
+      ]
+    },
+    {
+      "key": "pressureUnit",
+      "label": "Pressure unit (boost, oil, fuel, tyres)",
+      "type": "choice",
+      "default": "bar",
+      "options": [
+        [
+          "bar",
+          "bar"
+        ],
+        [
+          "psi",
+          "psi"
+        ],
+        [
+          "kpa",
+          "kPa"
+        ]
+      ]
+    },
+    {
+      "key": "torqueUnit",
+      "label": "Torque unit",
+      "type": "choice",
+      "default": "nm",
+      "options": [
+        [
+          "nm",
+          "Nm"
+        ],
+        [
+          "lbft",
+          "lb-ft"
+        ]
+      ]
+    },
+    {
+      "key": "powerUnit",
+      "label": "Power unit",
+      "type": "choice",
+      "default": "kw",
+      "options": [
+        [
+          "kw",
+          "kW"
+        ],
+        [
+          "hp",
+          "hp"
+        ],
+        [
+          "ps",
+          "PS"
+        ]
+      ]
+    },
+    {
+      "key": "distUnit",
+      "label": "Distance and speed",
+      "type": "choice",
+      "default": "km",
+      "options": [
+        [
+          "km",
+          "km, km/h"
+        ],
+        [
+          "mi",
+          "miles, mph"
+        ]
+      ]
+    },
+    {
+      "key": "volumeUnit",
+      "label": "Fuel volume (with miles: consumption in mpg)",
+      "type": "choice",
+      "default": "l",
+      "options": [
+        [
+          "l",
+          "litres"
+        ],
+        [
+          "gal",
+          "US gallons"
+        ],
+        [
+          "galuk",
+          "UK gallons"
+        ]
+      ]
+    },
+    {
+      "key": "lambdaAs",
+      "label": "Lambda shown as",
+      "type": "choice",
+      "default": "lambda",
+      "options": [
+        [
+          "lambda",
+          "lambda"
+        ],
+        [
+          "afr",
+          "AFR (air-fuel ratio)"
         ]
       ]
     },
@@ -317,6 +575,13 @@
       "type": "bool",
       "default": false
     },
+    {"key": "advanced", "label": "Advanced settings", "type": "bool", "default": false},
+    {"key": "hunter", "label": "Signal Hunter tab (developer)", "type": "bool", "default": false, "when": {"advanced": true}},
+    {"key": "hunterLabel", "label": "Signal Hunter: label", "type": "choice", "default": "door", "when": {"advanced": true, "hunter": true},
+     "options": [["door", "Door"], ["window", "Window"], ["climate", "Climate"], ["wiper", "Wiper"], ["light", "Light"], ["button", "Button"], ["mode", "Mode"], ["other", "Other"]]},
+    {"key": "hunterWindow", "label": "Signal Hunter: window length", "type": "number", "unit": "s", "default": 30, "steps": [10, 20, 30], "when": {"advanced": true, "hunter": true}},
+    {"key": "hunterSpeed", "label": "Signal Hunter: play speed", "type": "number", "unit": "x", "default": 0.25, "steps": [0.25, 1], "when": {"advanced": true, "hunter": true}},
+    {"key": "hunterNoisy", "label": "Signal Hunter: show noisy values", "type": "bool", "default": false, "when": {"advanced": true, "hunter": true}},
     {
       "key": "theme",
       "label": "Colour theme",

@@ -18,15 +18,22 @@
 const fs = require('fs');
 const path = require('path');
 const mgu = require('./kit/mgu');
+const { Program } = require('./program');
 const { withAlpha } = require('./kit/canvas');
 const G = require('./kit/gauges');
+const { t: translate } = require('./kit/i18n');
 const Demo = require('./demo');
+const Engine = require('./kit/engine');
 const { GearGuess, selectionOf } = require('./kit/car');
 const { Diag } = require('./kit/diag');
 const { DidReader } = require('./kit/dids');
+const { Tpms } = require('./tpms');
+const TwinDme = require('./kit/twin_dme');
+const { watchCondition } = require('./kit/condition');
 
 const W = 1600, H = 520;
 const PAGES = ['engine', 'thermal', 'fuel', 'chassis'];
+const { blend } = require('./blend');
 const FUEL = ['iat', 'hpfp', 'lpfp', 'timing', 'boostCtl', 'load'];   // engine unit values read fast on the Fuel & ignition page
 /** Target-vs-actual pairs on the Fuel & ignition page: read together, [target, actual] keys of config.dme. */
 const PAIR = { boostCtl: ['boostTarget', 'boostActual'], load: ['loadTarget', 'loadActual'] };
@@ -38,7 +45,7 @@ const HIST_SEC = 300;
 const TYRE_T = [-40, 150], TYRE_P = [0.5, 6], TYRE_PT = [1, 6];
 const RANGE = {
     rpm: [0, 12000], coolant: [-40, 160], oil: [-40, 170], gearbox: [-40, 160], egs: [-40, 160], ambient: [-50, 60], timing: [-64, 64],
-    boostFes: [-1, 4], boostDme: [-1, 4], boostTarget: [-1, 4], boostActual: [-1, 4], loadTarget: [0, 250], loadActual: [0, 250], tFL: TYRE_T, tFR: TYRE_T, tRL: TYRE_T, tRR: TYRE_T,
+    boostFes: [-1, 4], boostDme: [-1, 4], boost2: [-1, 4], boostTarget: [-1, 4], boostActual: [-1, 4], loadTarget: [0, 250], loadActual: [0, 250], tFL: TYRE_T, tFR: TYRE_T, tRL: TYRE_T, tRR: TYRE_T,
     pFL: TYRE_P, pFR: TYRE_P, pRL: TYRE_P, pRR: TYRE_P, ptFL: TYRE_PT, ptFR: TYRE_PT, ptRL: TYRE_PT, ptRR: TYRE_PT,
 };
 /*
@@ -47,6 +54,13 @@ const RANGE = {
  * next start shows them straight away.
  */
 // (tyre temperatures are not doubtful any more: with the right scaling a car's "no data" is 65535)
+/** boostMax setting -> the boost dial's top in bar, in psi and in kPa */
+const BOOST_MAX = { '2.0': [2, 30, 200], '2.5': [2.5, 36, 250], '3.0': [3, 44, 300], '3.5': [3.5, 50, 350] };
+/**
+ * Pressure units (values arrive in bar): [factor from bar, label, decimals for boost / LPFP / tyres].
+ * kPa reads in whole numbers like psi (1 bar = 100 kPa = 14.5038 psi).
+ */
+const PRESS = { bar: [1, 'bar', 2, 1, 1], psi: [14.5038, 'psi', 1, 0, 0], kpa: [100, 'kPa', 0, 0, 0] };
 const MOVE = { gearbox: 1, egs: 1, boostFes: 0.03, boostDme: 0.03 };
 /** Remembered per car: which groups sent real data (the "Auto" setting shows only those). */
 const GROUP = { gearbox: 'gearbox', boostFes: 'boost', boostDme: 'boost', tFL: 'tyreTemp', tFR: 'tyreTemp', tRL: 'tyreTemp', tRR: 'tyreTemp',
@@ -171,6 +185,31 @@ mgu.run({
             awdSeen = true; log.info('all-wheel drive detected');
             try { fs.writeFileSync(AWD_FILE, JSON.stringify({ seen: true })); } catch (e) { log.warn('awd save: ' + e); }
         };
+        // the misfire counter's reset: the counts per cylinder when Reset was pressed, kept until the engine unit
+        // starts a new driving cycle (a count lower than its base) - nothing is cleared in the car
+        const MIS_FILE = path.join(ctx.dataDir, 'misfire.json');
+        let misBase = null;
+        try { misBase = JSON.parse(fs.readFileSync(MIS_FILE, 'utf8')) || null; } catch (e) { /* none */ }
+        const saveMisBase = (b) => {
+            misBase = b;
+            try { if (b) fs.writeFileSync(MIS_FILE, JSON.stringify(b)); else fs.unlinkSync(MIS_FILE); } catch (e) { /* none to remove */ }
+        };
+        /** The counts since Reset ({ counts, since } or { counts } this drive), from the engine unit's counts. */
+        const misShown = (counts) => {
+            if (!Array.isArray(counts) || !counts.length || !misBase) return { counts };
+            // more cylinders than at the Reset (a V8's bank 2 from its second engine unit, found later): those
+            // count from now on, the Reset stays
+            if (Array.isArray(misBase.counts) && misBase.counts.length < counts.length && counts.slice(misBase.counts.length).every(G.isNum)) {
+                saveMisBase(Object.assign({}, misBase, { counts: misBase.counts.concat(counts.slice(misBase.counts.length)) }));
+            }
+            const b = misBase.counts;
+            if (b.length !== counts.length || counts.some((c, i) => G.isNum(c) && G.isNum(b[i]) && c < b[i])) {
+                log.info('misfire counter: a new driving cycle, the reset is done with');
+                saveMisBase(null);
+                return { counts };
+            }
+            return { counts: counts.map((c, i) => (G.isNum(c) ? c - (b[i] || 0) : c)), since: misBase.t };
+        };
         // which groups / sources this car has sent real data for (see MOVE, GROUP)
         const SEEN_FILE = path.join(ctx.dataDir, 'seen.json');
         let seen = {};
@@ -217,8 +256,30 @@ mgu.run({
             return { rear: null, from: null };
         };
         const guess = new GearGuess();
+        let selOwns = false;     // live.gear / stage came from DataPowerTrain2's gear selection
         let gearLogs = 0, lastModeKey = '';
+        // the background round only with the engine running (rpm seen lately) or the ignition on (the car's state 7+)
+        let rpmT = 0, carState;
+        let powerRpmT = 0, torqueT = 0, powerT = 0;
+        // SP21 reports signed display kW around 2047 (4095 unavailable). The parallel percentage
+        // can stay at full load in Park, so never fall back to it after a valid direct reading.
+        let powertrain = false;
+        const sportPower = (raw, direct) => {
+            logRaw(direct ? 'FES powertrain power' : 'FES power %', raw);
+            if (!direct && powertrain) return;
+            const valid = Number.isInteger(raw) && (direct ? raw > 0 && raw < 4095 : raw >= 0 && raw <= 100);
+            if (direct && !valid && !powertrain) return;
+            powertrain = direct;
+            powerT = Date.now();
+            live.powerPct = live.powerKW = null;
+            if (!valid) return;
+            if (direct) put('powerKW', Math.max(0, raw - 2047));
+            else put('powerPct', sc('sportPct', raw));
+        };
+        watchCondition(ctx.signals, log, (n) => { carState = n; });
         const put = (k, v) => {
+            if (k === 'rpm') powerRpmT = 0;
+            if (k === 'torque') torqueT = 0;
             if (v === null || v === undefined || !isFinite(v)) return;
             lastCar = Date.now();
             const r = RANGE[k];
@@ -229,6 +290,8 @@ mgu.run({
                 else if (!moved[k] && Math.abs(v - first[k]) >= MOVE[k]) { moved[k] = true; remember([GROUP[k], k]); }
             } else if (GROUP[k]) remember([GROUP[k]]);
             live[k] = v;
+            if (k === 'rpm') powerRpmT = rpmT = lastCar;
+            if (k === 'torque') torqueT = lastCar;
             if (k === 'boostFes' || k === 'boostDme') { updBoost(); return; }
             raise(peak, k, v);
             if (k === 'rpm' || k === 'torque') {
@@ -242,6 +305,12 @@ mgu.run({
                 live.gearGuess = live.speed < 3 ? null : g;
             }
         };
+        // engine profile (diesel / petrol): rpm bar end and the Auto redline
+        const engine = new Engine({ settings, dataDir: ctx.dataDir, log });
+        // S / M from the cluster's programme display, steadied with the setting programSteady (program.js, #193)
+        const program = new Program({ steady: () => settings.get('programSteady') === true, onChange: (v) => { live.program = v; } });
+        settings.onChange((key) => { if (key === 'programSteady') program.recheck(); });
+        let tankLive = null, tankT = 0, handL = null;     // the Fuel mix page's fuel in the tank (drawMix)
         const watches = [
             ['de.bmw.infotainment.vehicle.CDS', {
                 statusEngineSpeed2: (v) => put('rpm', sc('rpm', v.actualValueRPMEngineCrankshaft)),
@@ -270,22 +339,27 @@ mgu.run({
                     log.info('car units: pressure ' + (press || '?') + ', temperature ' + (temp || '?'));
                 },
             }],
-            ['de.bmw.infotainment.vehicle.Vehicle2', { statusCarSpeed2: (v) => put('speed', sc('speed', v.speedVehicleCentreOfGravity)) }],
+            ['de.bmw.infotainment.vehicle.Vehicle2', Object.assign({ statusCarSpeed2: (v) => put('speed', sc('speed', v.speedVehicleCentreOfGravity)) }, engine.handlers())],
             ['de.bmw.infotainment.drivingexcitement.FES', {
                 statusSwitchDriveDynamicSport2: (v) => {
                     logRaw('FES boost', v.displayBoostPressure);
                     logRaw('FES g [lat, long]', [v.displayLateralAcceleration, v.displayLongitudinalAcceleration]);
-                    put('boostFes', sc('boost', v.displayBoostPressure));
+                    // in the car's pressure unit: 0.01 bar (or 1 kPa) a step, 0.1 psi a step on a car set to psi (issue #186)
+                    const b = sc('boost', v.displayBoostPressure);
+                    put('boostFes', G.isNum(b) && carUnits.press === 'PSI' ? b * 10 / 14.5038 : b);
                 },
-                // the HMI's sport display: power / torque in % of the car's maximum
-                statusVehicleDynamicEngine: (v) => { put('powerPct', sc('sportPct', v.displaySportEnginePower)); put('torquePct', sc('sportPct', v.displaySportEngineTorque)); },
+                statusVehicleDynamicEngine: (v) => {
+                    sportPower(v && v.displaySportEnginePower, false);
+                    if (v) put('torquePct', sc('sportPct', v.displaySportEngineTorque));
+                },
+                displaySportPowertrain: (v) => sportPower(v && v.displaySportPowerPowertrain, true),
                 // negative = engine braking (falling rpm): shown as 0
                 statusActualValueTorque2: (v) => { const tq = sc('torque', v.actualValueTorqueCrankshaft); put('torque', tq === null ? null : Math.max(0, tq)); },
             }],
             ['de.bmw.infrastructure.VehicleInformation', {
                 statusGearboxDrive: (v) => {
                     const g = gearOf(v && v.statusActualGearDrive);
-                    if (g !== undefined) { live.gear = g; lastCar = Date.now(); }
+                    if (g !== undefined) { live.gear = g; lastCar = Date.now(); selOwns = false; }
                     live.stage = STAGES[v && v.statusActualStageDrive];
                     live.gearMode = modeOf(v);
                     // field names / values differ per car: log them so the D/S/M detection can be checked
@@ -296,9 +370,10 @@ mgu.run({
                 DataPowerTrain2: (v) => {
                     logRaw('gear selection', v && v.statusGearSelectionDrive);
                     const sel = selectionOf(v && v.statusGearSelectionDrive);
-                    if (!sel) return;
+                    // no value: a manual sends "R" with reverse in and this otherwise, so that R no longer holds (#209)
+                    if (!sel) { if (selOwns) { live.stage = undefined; live.gear = undefined; selOwns = false; } return; }
                     if (sel.stage !== undefined) live.stage = sel.stage;
-                    live.gear = sel.gear; lastCar = Date.now();
+                    live.gear = sel.gear; lastCar = Date.now(); selOwns = true;
                 },
             }],
             ['de.bmw.infrastructure.analytics.BasicDataSet', {
@@ -344,10 +419,16 @@ mgu.run({
                 // S / M next to the gear: this car sends no selector programme with the gearbox status
                 dataDisplayGearbox: (v) => {
                     logRaw('gear programme', v && v.displayProgramGearbox);
-                    live.program = PROGRAMS[v && v.displayProgramGearbox] || null;
+                    program.set(PROGRAMS[v && v.displayProgramGearbox] || null);
                 },
             }],
         ];
+        // the fuel in the tank for the Fuel mix page, only with it switched on (issue #203)
+        if (settings.get('flexBlend') === true) {
+            watches.push(['de.bmw.infotainment.KombiIF', {
+                statusRangeTankStatus: (v) => { const l = v && Number(v.fluidLevelFuelTank); if (G.isNum(l) && l > 0 && l < 255) { tankLive = l; tankT = Date.now(); } },
+            }]);
+        }
         log.info('subscribing signals');
         // tyre values: also read every 10 s - BMW's own x_call only ever reads them, so a car may not notify them
         const subs = [], startT = Date.now();
@@ -356,6 +437,8 @@ mgu.run({
             .then((all) => log.info('signals: ' + all.map((s) => s.iface.split('.').pop() + (s.error ? '(err)' : '')).join(' ')));
 
         const demo = new Demo();
+        demo.setRedline(engine.redline());
+        engine.onChange(() => demo.setRedline(engine.redline()));
         // Auto: demo only until the car answers - a parked car sends nothing new for minutes, which is not "no car"
         const carPresent = () => lastCar > 0 || subs.some((s) => s.available);
         const usingDemo = () => settings.get('demo') === 'on' || (settings.get('demo') === 'auto' && !carPresent() && Date.now() - startT > 5000);
@@ -399,8 +482,16 @@ mgu.run({
         link.quiet = true;
         link.init();
         const rd = new DidReader(link, { ecu: dme.ecu });
+        // a V8 with a second engine unit (0x13, bank 2): its misfire monitors after the master's (kit/twin_dme.js)
+        const twin = new TwinDme(link, { dataDir: ctx.dataDir, log, vin: true });
+        // a V8's own Auto redline for the tach (6500 an N63, 7200 an M car's S63 / S68), once its engine units are known
+        engine.setAuto(twin.redline);
+        const twinRed = setInterval(() => { twin.on(); engine.setAuto(twin.redline); }, 5000);
+        if (twinRed.unref) twinRed.unref();
         // xDrive front axle torque from the transfer case unit (config.xdrive), read while the Chassis page is on screen
         const xcfg = Object.assign({ front: [], gearRatios: [] }, (ctx.spec.config && ctx.spec.config.xdrive) || {});
+        // tyre sensors from the DSC (0x29), read-only UDS 0x22, only on the Chassis page (config.tpms)
+        const tpms = new Tpms(link, { config: (ctx.spec.config && ctx.spec.config.tpms) || {} });
         let chassisSeen = 0, lmvAt = 0;
         const fuelT = {}, fuelFail = {}, fuelTry = {};
         let fuelSeen = 0, engineSeen = 0, fuelTimer = null, fuelBusy = false, fuelLast = 0;
@@ -410,15 +501,103 @@ mgu.run({
          * config.dme.misfire.tid, default 0C = this driving cycle). misMode: which request this engine
          * answers (false = service 06, true = UDS F6xx, null = not found yet); misCyl: cylinders found.
          */
-        let misMode = null, misCyl = 0;
-        async function readMisfire() {
-            const m = dme.misfire || {}, ecu = m.ecu == null ? dme.ecu : m.ecu, tid = parseInt(m.tid || '0C', 16);
-            if (misMode === null) {
-                if (await rd.monitor(ecu, 0xA2, false)) misMode = false;
-                else if (await rd.monitor(ecu, 0xA2, true)) misMode = true;
-                else return null;
+        let misMode = null, misCyl = 0, misEcu = null, misRetryAt = 0;
+        const MIS_RETRY_MS = 300000;
+        const hx = (n) => n.toString(16).toUpperCase().padStart(2, '0');
+        /* One misfire monitor's results from the unit that has them: asked directly (service 06 or UDS F6xx), or, for a
+         * unit that only answers OBD requests sent to all units (misMode 'all'), that way and its own reply taken. */
+        async function misMonitor(mid) {
+            if (misMode !== 'all') return rd.monitor(misEcu, mid, misMode);
+            const reps = await link.functional(0x06, [mid], { idleMs: 600, maxMs: 2500 });
+            const u = reps.get(misEcu);
+            return u && u[0] === 0x46 ? DidReader.records06(u, mid, false) : null;
+        }
+        /* Which unit and request give the misfire counts: the engine unit (config.dme.misfire.ecu, else the DME) asked
+         * directly, then the V8's second unit (on an S63 it has all eight cylinders' monitors and the master none), then
+         * UDS F6xx, then service 06 to all units (their lists of monitors, MID A0, say which has cylinder 1's).
+         * Nothing found: asked again after MIS_RETRY_MS. */
+        async function findMisfire(m) {
+            const own = m.ecu == null ? dme.ecu : m.ecu;
+            const units = m.ecu == null && own !== TwinDme.SLAVE ? [own, TwinDme.SLAVE] : [own];
+            for (const e of units) if (await rd.monitor(e, 0xA2, false)) { misEcu = e; misMode = false; return true; }
+            if (await rd.monitor(own, 0xA2, true)) { misEcu = own; misMode = true; return true; }
+            const reps = await link.functional(0x06, [0xA0], { idleMs: 800, maxMs: 3000 });
+            for (const [e, u] of reps) {
+                if (u[0] !== 0x46 || u[1] !== 0xA0 || u.length < 6 || !(u[2] & 0x40)) continue;     // 0x40 = A2, cylinder 1
+                let n = 0;
+                while (n < 12 && u[2 + ((n + 1) >> 3)] & (0x80 >> ((n + 1) & 7))) n++;
+                misEcu = e; misMode = 'all'; misCyl = n;
+                log.info('misfire counter: ' + n + ' cylinders at 0x' + hx(e) + ' (OBD to all units)');
+                return true;
             }
-            if (!misCyl) {
+            return false;
+        }
+        // when the misfire counts are coloured: the total from MIS_WARN (yellow) and MIS_CRIT (red), a cylinder from
+        // MIS_CYL_WARN
+        const MIS_WARN = 100, MIS_CRIT = 500, MIS_CYL_WARN = 50;
+        // the second engine unit's misfire monitor ids (its own list, MID A0): null = not asked yet, false = it has none
+        let misSlave = null, misSlaveT = 0, misSlaveFails = 0;
+        const SLAVE_RETRY_MS = 60000;
+        /**
+         * Bank 2's counts from the second engine unit (0x13) of a twin-unit V8, in its own order, or null.
+         * Only the ids its list (MID A0) names are asked (A2.. on its own numbering, or A6.. on the engine's); a unit
+         * that doesn't answer is asked again after a minute, so the master's counts never wait for it.
+         */
+        // (asked only after the master's counts came: whether the second unit answered at all goes to twin.slaveReply(),
+        // so a head unit moved from a V8 to a car with one engine unit asks the index again)
+        const slaveHeard = (mid) => { const r = rd.raws[rd.monitorKey(TwinDme.SLAVE, mid, misMode)]; heard2(!!(r && r.bytes)); };
+        // when the second unit last left a request unanswered (0 = it answers): its misfires, asked with service 06's
+        // 4 s wait, are left alone a minute after that, so the master's counts don't wait for a unit that isn't there
+        let quiet2T = 0;
+        const heard2 = (ok) => { quiet2T = ok ? 0 : Date.now(); twin.slaveReply(ok); };
+        async function readSlaveMisfire(tid) {
+            if (misSlave === false || (misSlaveFails >= 2 && Date.now() - misSlaveT < SLAVE_RETRY_MS)) return null;
+            if (quiet2T && Date.now() - quiet2T < SLAVE_RETRY_MS) return null;
+            misSlaveT = Date.now();
+            if (misSlave === null) {
+                const sup = await rd.supported(TwinDme.SLAVE, 0xA0, misMode);
+                slaveHeard(0xA0);
+                if (!sup) { misSlaveFails++; return null; }
+                const mids = sup.filter((m) => m >= 0xA2 && m < 0xA2 + 12);
+                misSlave = mids.length ? mids : false;
+                log.info('misfire counter: second engine unit ' + (mids.length ? mids.length + ' cylinders (MID ' + mids.map((m) => m.toString(16).toUpperCase()).join(' ') + ')' : 'has no misfire monitors'));
+                if (!misSlave) return null;
+            }
+            const out = [];
+            for (const mid of misSlave) {
+                const res = await rd.monitor(TwinDme.SLAVE, mid, misMode);
+                slaveHeard(mid);
+                if (!res) { misSlaveFails++; return null; }
+                const tr = res.find((x) => x.tid === tid) || res[0];
+                out.push(tr.value >= 65535 ? null : tr.value);
+            }
+            misSlaveFails = 0;
+            return out;
+        }
+        async function readMisfire() {
+            const counts = await readMasterMisfire();
+            if (!counts) return null;
+            // the counts came from the second unit itself, or by asking all units: nothing more to add
+            if (misEcu !== (dme.misfire && dme.misfire.ecu != null ? dme.misfire.ecu : dme.ecu) || misMode === 'all') return counts;
+            // a twin-unit engine whose master lists only its own bank: bank 2's after it (cylinders perBank + 1 ..)
+            const m = dme.misfire || {};
+            if (m.ecu == null && await twin.detect() && misCyl <= twin.perBank) {
+                const more = await readSlaveMisfire(parseInt(m.tid || '0C', 16));
+                if (more && more.length) return counts.concat(more);
+                // its cylinders known but no answer this time: '-' for them, so the count of cells (and a Reset) stays
+                if (Array.isArray(misSlave)) return counts.concat(misSlave.map(() => null));
+            }
+            return counts;
+        }
+        async function readMasterMisfire() {
+            const m = dme.misfire || {}, tid = parseInt(m.tid || '0C', 16);
+            if (misMode === null) {
+                if (Date.now() < misRetryAt) return null;
+                if (!(await findMisfire(m))) { misRetryAt = Date.now() + MIS_RETRY_MS; return null; }
+                if (misMode !== 'all') log.info('misfire counter: at 0x' + hx(misEcu) + (misMode ? ' (UDS F6xx)' : ' (OBD 06)'));
+            }
+            const ecu = misEcu;
+            if (!misCyl && misMode !== 'all') {
                 // the engine unit's own list of its misfire monitors (MID A0) gives the cylinder count
                 const sup = await rd.supported(ecu, 0xA0, misMode);
                 let n = 0;
@@ -427,11 +606,12 @@ mgu.run({
             }
             const counts = [];
             for (let c = 0; c < (misCyl || 12); c++) {
-                const res = await rd.monitor(ecu, 0xA2 + c, misMode);
+                const res = await misMonitor(0xA2 + c);
                 if (!res) {
                     // counting without the list: a refusal past cylinder 1 ends the engine; no reply is
                     // a missed round, not the end (it would cut a 6-cylinder short)
-                    if (misCyl || !c || !/^NRC/.test(rd.raws[rd.monitorKey(ecu, 0xA2 + c, misMode)].why)) return null;
+                    const r = rd.raws[rd.monitorKey(ecu, 0xA2 + c, misMode)];
+                    if (misCyl || !c || !r || !/^NRC/.test(r.why)) return null;
                     break;
                 }
                 const tr = res.find((x) => x.tid === tid) || res[0];
@@ -444,6 +624,28 @@ mgu.run({
         async function readBoost() {
             await freshBaro();
             const m = await rd.value('boost', dme.boost);
+            return m === null ? null : (m - baro) / 100;
+        }
+        /*
+         * Bank 2's boost on a twin-unit V8: the second engine unit (0x13) answers the same identifiers for its own
+         * bank's turbo. Asked only while the master's SGBD index says two units, and Boost isn't set to Hide; only
+         * the identifier bank 1 is read from (one request a round), with a short wait: a second unit that doesn't
+         * answer (a head unit moved to another car, the unit asleep) mustn't hold up bank 1's readings.
+         */
+        const B2_MS = 600;
+        const boost2List = (dme.boost || []).map((c) => Object.assign({}, c, { ecu: TwinDme.SLAVE, timeoutMs: B2_MS }));
+        const boost2Wanted = () => boost2List.length > 0 && settings.get(SHOW.boost) !== 'off' && twin.on();
+        async function readBoost2() {
+            if (!await twin.detect()) return null;       // a twin answer kept from another car: not before the index says so
+            await freshBaro();
+            const c = boost2List[rd.pick.boost || 0];
+            const m = await rd.value('boost2', [c]);
+            const r = rd.raws[rd.key(c)];
+            // the master's boost answered just before (this round, not an earlier one): whether the second unit answered
+            // at all (a value or a refusal) goes to twin.slaveReply()
+            if (fuelT.boost && fuelT.boost >= (fuelTry.boost || 0) && Date.now() - fuelT.boost < 3000) heard2(!!(r && r.bytes));
+            // its first replies go to the log, to check the second unit's scaling against the master's
+            if (r) logRaw('boost bank 2 ' + DidReader.label(c), r.bytes || r.why);
             return m === null ? null : (m - baro) / 100;
         }
         /** Outside air pressure (kPa), read again once a minute: boost = absolute pressure minus it. */
@@ -477,13 +679,25 @@ mgu.run({
             live.lmvFront = v; lmvAt = Date.now(); lastCar = lmvAt;
             if (v > 20) markAwd();                    // torque going to the front axle
         }
+        /** One TPMS read inside the same poll cycle; its raw reply goes to the log for later calibration. */
+        async function readTpms(step) {
+            if (!step) return;
+            const r = await tpms.read(step);
+            if (!r) return;
+            if (r.bytes) logRaw('TPMS ' + r.did, r.bytes);
+            else if (r.why) logRaw('TPMS ' + r.did + ' reply', r.why);
+        }
         /*
          * Fast (~2/s) for the values of the page on screen (Fuel & ignition, or boost on Engine when it
          * comes from the engine unit), all of them every 5 s otherwise so the history keeps filling.
          */
         async function pollFuel() {
+            let engineRuns, now, tpmsMode, tpmsStep, fast, slowRound;
             fuelBusy = true; fuelLast = Date.now();
-            const now = Date.now(), needBoost = boostFromDme();
+            // the engine running or the ignition on (diagnosis, standing: the car's state 7 and up), or a page that
+            // shows these values on screen: else nothing is asked (a car going to sleep is kept awake by requests)
+            engineRuns = G.isNum(live.rpm) && live.rpm > 400 && Date.now() - rpmT < 5000;
+            now = Date.now(); const needBoost = boostFromDme(), needB2 = boost2Wanted();
             // oil temperature from the engine unit while the car's own signal has none (a 330e sends none)
             const needOil = (dme.oil || []).length > 0 && now - oilCarT > 15000;
             // a value set to Hide is not asked for at all
@@ -492,18 +706,31 @@ mgu.run({
             // transfer case: only on the Chassis page with the xDrive card shown, and only while the car's own split is missing
             const onChassis = now - chassisSeen < 1500 && xcfg.front.length > 0 && settings.get('xdrive') !== 'off'
                 && !(G.isNum(live.splitRear) && now - splitAt < SPLIT_STALE);
-            const fast = onFuelPage ? FUEL.filter(want) : now - engineSeen < 1500 && needBoost ? ['boost'] : onChassis ? ['lmv'] : null;
+            // tyre sensors: same Chassis page, only with the tyre card/details enabled and the car active (same gate as the link poll)
+            tpmsMode = now - chassisSeen < 1500 && settings.get('showTyres') !== 'off'
+                && settings.get('showTyreDetails') !== 'off' && (engineRuns || carState >= 7);
+            tpmsStep = tpmsMode ? tpms.next(now) : null;
+            // bank 2 is compared with bank 1 from the same identifier, so the master's is read too
+            const engineKeys = [(needBoost || needB2) && 'boost', needB2 && 'boost2'].filter(Boolean);
+            fast = onFuelPage ? FUEL.filter(want) : now - engineSeen < 1500 && engineKeys.length ? engineKeys : onChassis ? ['lmv'] : null;
+            // with tyre details on, the Chassis page needs its own ~2 s cadence; its slow DME round stays at 5 s
+            const slowDue = !fast && now - (pollFuel.slowAt || 0) >= 5000;
+            slowRound = !fast && (!tpmsMode || slowDue);
             // misfire counts change slowly: every 4th fast round on its page (~2 s), every slow round otherwise
             pollFuel.n = (pollFuel.n || 0) + 1;
-            const misNow = want('misfire') && (!fast || (onFuelPage && pollFuel.n % 4 === 0));
+            const misNow = want('misfire') && (fast ? (onFuelPage && pollFuel.n % 4 === 0) : slowRound);
             try {
-                if (link.available) {
-                    const keys = (fast || FUEL.filter(want).concat(needBoost ? ['boost'] : [], needOil ? ['oil'] : [], want('egs') ? ['egs'] : [])).concat(misNow ? ['misfire'] : []);
+                if (link.available && (fast || engineRuns || carState >= 7)) {
+                    const keys = (fast || (slowRound ? FUEL.filter(want).concat(engineKeys, needOil ? ['oil'] : [], want('egs') ? ['egs'] : []) : []))
+                        .concat(misNow ? ['misfire'] : []);
+                    if (tpmsStep) keys.push('tpms');
+                    if (!fast && slowRound) pollFuel.slowAt = now;
                     for (const k of keys) {
+                        if (k === 'tpms') { await readTpms(tpmsStep); continue; }
                         if ((fuelFail[k] || 0) >= 3 && Date.now() - (fuelTry[k] || 0) < 30000) continue;
                         fuelTry[k] = Date.now();
                         if (k === 'lmv') { await readLmv(); continue; }
-                        const v = k === 'boost' ? await readBoost() : k === 'misfire' ? await readMisfire() : PAIR[k] ? await readPair(k) : await rd.value(k, dme[k]);
+                        const v = k === 'boost' ? await readBoost() : k === 'boost2' ? await readBoost2() : k === 'misfire' ? await readMisfire() : PAIR[k] ? await readPair(k) : await rd.value(k, dme[k]);
                         if (k === 'egs' || k === 'timing') { const c = dme[k][rd.pick[k] || 0], r = c && rd.raws[rd.key(c)]; if (r) logRaw(k === 'egs' ? 'EGS' : 'timing', r.bytes || r.why); }
                         // the first replies of the target / actual identifiers go to the log, to check their scaling
                         if (PAIR[k]) PAIR[k].forEach((x) => { const c = (dme[x] || [])[rd.pick[x] || 0], r = c && rd.raws[rd.key(c)]; if (r) logRaw(x + ' ' + DidReader.label(c), r.bytes || r.why); });
@@ -517,7 +744,9 @@ mgu.run({
                 }
             } catch (e) { log.warn('engine unit poll: ' + e); }
             fuelBusy = false;
-            fuelTimer = setTimeout(pollFuel, fast ? 400 : 5000);
+            // with tyre details on, wake at the next TPMS request; otherwise the previous 400 ms / 5 s cadence
+            const nextMs = fast ? 400 : tpmsMode ? Math.max(100, Math.min(2000, tpms.msUntil(now))) : 5000;
+            fuelTimer = setTimeout(pollFuel, nextMs);
         }
         fuelTimer = setTimeout(pollFuel, 1000);
         /** Page opened: don't wait for the slow timer. */
@@ -549,10 +778,12 @@ mgu.run({
         }, 1000);
 
         /* ---------- units ---------- */
-        const T = (c) => (c == null ? null : settings.get('tempUnit') === 'F' ? c * 9 / 5 + 32 : c);
-        const tU = () => (settings.get('tempUnit') === 'F' ? '°F' : '°C');
-        const Pt = (b) => (b == null ? null : settings.get('pressUnit') === 'psi' ? b * 14.5038 : b);
-        const P = (b) => (b == null ? null : settings.get('pressUnit') === 'psi' ? b * 14.5038 : b);
+        const T = (c) => (c == null ? null : settings.get('tempUnit') === 'f' ? c * 9 / 5 + 32 : c);
+        const tU = () => (settings.get('tempUnit') === 'f' ? '°F' : '°C');
+        const pressU = () => PRESS[settings.get('pressUnit')] || PRESS.bar;
+        const P = (b) => (b == null ? null : b * pressU()[0]);
+        const Pt = P;
+        const pU = () => pressU()[1];
         const V = (k) => (k == null ? null : settings.get('speedUnit') === 'mph' ? k * 0.621371 : k);
 
         /* ---------- drawing ---------- */
@@ -564,20 +795,38 @@ mgu.run({
 
         /** G20-style frame: tab bar with the page names along the top. */
         function header(cv, t) {
-            G.frame(cv, t, ['Engine', 'Thermals', 'Fuel & ignition', 'Chassis'], page, [usingDemo() && { text: 'DEMO' }]);
+            G.frame(cv, t, ['Engine', 'Thermals', 'Fuel & ignition', 'Chassis'].concat(mixOn() ? ['Fuel mix'] : []), page, [usingDemo() && { text: 'DEMO' }]);
         }
 
         /** Power in kW: { kw, calc } (calc = estimated from torque x rpm, no sport-display data). */
         function power(d) {
-            const useSport = settings.get('powerSource') !== 'calc' && G.isNum(d.powerPct);
-            if (useSport) return { kw: d.powerPct / 100 * settings.get('maxPower'), calc: false };
-            return { kw: G.isNum(d.powerCalc) ? d.powerCalc : null, calc: true };
+            const manual = settings.get('powerSource') === 'calc';
+            const fresh = (at) => Date.now() - at < 5000;
+            const idle = !d.rpm && !d.torque && (d.powerKW === 0 || d.powerPct === 0);
+            if (!manual && (usingDemo() || fresh(powerT) || idle)) {
+                if (G.isNum(d.powerKW)) return { kw: d.powerKW, calc: false };
+                if (G.isNum(d.powerPct)) return { kw: d.powerPct / 100 * settings.get('maxPower'), calc: false };
+            }
+            const crank = manual || usingDemo() || (fresh(torqueT) && fresh(powerRpmT));
+            return { kw: crank && G.isNum(d.powerCalc) ? d.powerCalc : null, calc: true };
         }
         const PW = (kw) => (G.isNum(kw) ? kw * ({ kw: 1, hp: 1.34102, ps: 1.35962 }[settings.get('powerUnit')] || 1) : null);
         const pwU = () => ({ kw: 'kW', hp: 'hp', ps: 'PS' }[settings.get('powerUnit')] || 'kW');
-        // torque: the car sends Nm; lb-ft on request (1 Nm = 0.737562 lb-ft)
-        const TQ = (nm) => (G.isNum(nm) ? (settings.get('torqueUnit') === 'lbft' ? nm * 0.737562 : nm) : null);
-        const tqU = () => (settings.get('torqueUnit') === 'lbft' ? 'lb-ft' : 'Nm');
+        // torque: the car sends Nm; lb-ft or kgm on request (1 Nm = 0.737562 lb-ft = 1 / 9.80665 kgm)
+        const TQ = (nm) => (G.isNum(nm) ? nm * ({ nm: 1, lbft: 0.737562, kgm: 1 / 9.80665 }[settings.get('torqueUnit')] || 1) : null);
+        const tqU = () => ({ nm: 'Nm', lbft: 'lb-ft', kgm: 'kgm' }[settings.get('torqueUnit')] || 'Nm');
+        /**
+         * End of the torque bar. kgm: the "Torque gauge max (kgm only)" setting as it is (40 = a 0-40 kgm bar);
+         * its default 100 is the Nm scale's end in kgm (900 Nm = 91.8 kgm, rounded up), as before this setting.
+         * Nm / lb-ft: as the original app, 900 Nm in the unit shown, rounded up (the setting is ignored).
+         */
+        function tqScale() {
+            if (settings.get('torqueUnit') === 'kgm') {
+                const m = settings.get('maxTorqueKgm') || 100;
+                return { max: m, niceMax: false, step: m <= 25 ? 5 : m <= 50 ? 10 : 20 };
+            }
+            return { max: TQ(900), niceMax: true };
+        }
 
         /**
          * { letter, num, est } for the gear readout, or null without any gear information.
@@ -608,15 +857,23 @@ mgu.run({
             if (gr) {
                 const nw = gr.num ? cv.text(gr.num, x + w - 24, gy, gz, t.text, { align: 'right', font: 'gear' }) : 0;
                 cv.text(gr.letter, x + w - 28 - nw, gy, gz, gr.letter === 'M' ? t.crit : gr.letter === 'S' ? t.accent : t.dim, { align: 'right', font: 'gear' });
-                if (gr.est) cv.text('EST.', x + w - 24, y + 36, 22, t.dim, { align: 'right', font: 'bold', spacing: 1 });
+                if (gr.est) cv.text('Est.', x + w - 24, y + 36, 22, t.dim, { align: 'right', font: 'bold', spacing: 0.3 });
             }
+        }
+
+        /** The rpm the cold zone starts at while the oil is cold (setting coldZone), or null. */
+        function coldZone(oil, red) {
+            if (settings.get('coldZone') === false || !G.isNum(oil) || oil >= 80 || !G.isNum(red)) return null;
+            const cold = Math.min(engine.value('coldLimit', { diesel: 3000, petrol: 4500 }), red);
+            const z = Math.round((cold + (red - cold) * G.clamp((oil - 30) / 50, 0, 1)) / 50) * 50;
+            return z < red ? z : null;
         }
 
         function drawEngine(cv, t, d) {
             engineSeen = Date.now();
-            if (boostFromDme()) kickFuel();
-            const red = settings.get('redline');
-            const max = Math.ceil((red + 1000) / 1000) * 1000;
+            if (boostFromDme() || boost2Wanted()) kickFuel();
+            const red = engine.redline();
+            const max = engine.scaleMax();
             const showPk = settings.get('peaks');
             // demo data keeps its own peaks, so they never mix with the car's; raising them every frame
             // also lets a held peak drop back while the car sends nothing new
@@ -628,28 +885,32 @@ mgu.run({
             // The room below the page (on the car, with no bar under it): half to the rpm bar, half to the
             // panel under it, which ends at the page's bottom: G.panel adds the room back to it
             const room = G.pageBottom(cv) - G.BOTTOM, half = Math.round(room / 2);
+            // the oil cold: from the cold limit (Redline's cold guard) to the redline faded yellow, the limit moving up as
+            // the oil warms to 80 °C, as an M car's rev band (#194; setting coldZone)
+            const cz = coldZone(d.oil, red);
             G.segBar(cv, t, 24, G.TOP, 1062, 226 + half, {
                 label: 'Engine speed', value: d.rpm, unit: 'rpm', decimals: 0, min: 0, max, step: 500,
-                scale: { every: 1000, div: 1000 }, ramp: 'hot', limit: red, marks: [{ value: red, color: 'crit' }],
+                scale: { every: 1000, div: 1000 }, ramp: 'hot', limit: red, marks: [{ value: red, color: 'crit' }].concat(cz ? [{ value: cz, color: 'warn' }] : []),
+                zones: cz ? [{ from: cz, to: red, color: 'warn' }] : undefined,
                 peak: showPk ? pk.rpm : null,
             });
-            // power: the sport display's % x your car's max power (tuned cars: set the tuned max);
-            // without sport-display data, torque x rpm. Shown in kW, hp or PS.
             const bars = (x, y, w, gap) => {
                 G.bar(cv, t, x, y, w, 92, {
                     label: pw.calc ? 'Power (torque x rpm)' : 'Power', value: PW(pw.kw), unit: pwU(), max: powMax, niceMax: true, ramp: 'hot',
-                    peak: showPk && G.isNum(pk.power) ? PW(pk.power) : null,
+                    peak: showPk && G.isNum(pk.power) ? PW(pk.power) : null, peakText: true,
                 });
-                G.bar(cv, t, x, y + gap, w, 92, { label: 'Torque', value: TQ(d.torque), unit: tqU(), max: TQ(900), niceMax: true, ramp: 'hot', peak: showPk ? TQ(pk.torque) : null });
+                G.bar(cv, t, x, y + gap, w, 92, Object.assign({ label: 'Torque', value: TQ(d.torque), unit: tqU(), decimals: settings.get('torqueUnit') === 'kgm' ? 1 : 0, ramp: 'hot', peak: showPk ? TQ(pk.torque) : null, peakText: true }, tqScale()));
             };
             if (shown('boost')) {
-                const psi = settings.get('pressUnit') === 'psi', pmax = psi ? 36 : 2.5;
+                const pu = settings.get('pressUnit'), psi = pu === 'psi', kpa = pu === 'kpa';
+                const bmax = BOOST_MAX[settings.get('boostMax')] || BOOST_MAX['2.5'], pmax = psi ? bmax[1] : kpa ? bmax[2] : bmax[0];
                 G.segBar(cv, t, 24, G.TOP + 242 + half, 1062, 226 - half, {
-                    label: 'Boost', value: P(d.boost), unit: settings.get('pressUnit'), decimals: psi ? 1 : 2, min: 0, max: pmax,
-                    step: psi ? 2 : 0.125, scale: { every: psi ? 6 : 0.5, decimals: psi ? 0 : 1 }, ramp: 'hot', limit: pmax * 0.85,
+                    label: 'Boost', value: P(d.boost), unit: pU(), decimals: pressU()[2], min: 0, max: pmax,
+                    step: psi ? 2 : kpa ? 12.5 : 0.125, scale: { every: psi ? (pmax > 40 ? 10 : 6) : kpa ? 50 : 0.5, decimals: psi || kpa ? 0 : 1 }, ramp: 'hot', limit: pmax * 0.85,
                     marks: [{ value: pmax * 0.85, color: 'warn' }], peak: showPk ? P(pk.boost) : null,
                 });
                 if (!G.isNum(d.boost) && !usingDemo()) cv.text(boostWhy(), 48, G.pageBottom(cv) - 14, 22, t.dim);
+                bank2Boost(cv, t, d, 24, G.TOP + 242 + half, 1062);
                 speedCard(cv, t, d, 1110, G.TOP, 466, 190);
                 bars(1110, 272 + half, 466, 132 + room - half);
             } else {
@@ -658,6 +919,25 @@ mgu.run({
                 bars(48, p.y + 14, 1014, p.h - 118);       // torque stays 12 over the panel's bottom
                 speedCard(cv, t, d, 1110, G.TOP, 466, G.BOTTOM - G.TOP);
             }
+        }
+        /**
+         * A twin-unit V8's bank 2 boost, left of the bar's own (bank 1) value, once the second engine unit has
+         * answered: '--' while it doesn't. In the warning colour when the banks differ by more than 0.2 bar
+         * under boost (one turbo making less than the other), bank 1 read from the master's same identifier.
+         */
+        function bank2Boost(cv, t, d, x, y, w) {
+            // (only once the master's boost has proven real, as bank 1's readout from it waits for)
+            if (usingDemo() || twin.twin !== true || !fuelT.boost2 || !trusted('boostDme')) return;
+            const now = Date.now(), v = now - fuelT.boost2 < 3000 && G.isNum(live.boost2) ? live.boost2 : null;
+            const b1 = G.isNum(d.boost) ? d.boost : null, dec = pressU()[2];
+            // apart: against bank 1 from the same identifier of the master (the bar may show the sport display's)
+            const m1 = fuelT.boost && now - fuelT.boost < 3000 && G.isNum(live.boostDme) ? live.boostDme : null;
+            const apart = v !== null && m1 !== null && Math.max(v, m1) > 0.3 && Math.abs(v - m1) > 0.2;
+            const uw1 = cv.textWidth(' ' + pU(), 26), nw = cv.textWidth(G.fmt(P(b1), dec), 64, { font: 'num' });
+            let rx = x + w - 24 - uw1 - nw - 44;
+            rx -= cv.text(' ' + pU(), rx, y + 60, 22, t.dim, { align: 'right' });
+            rx -= cv.text(G.fmt(P(v), dec), rx, y + 60, 34, v === null ? t.dim : apart ? t.warn : t.text, { align: 'right', font: 'num' });
+            cv.text('Bank 2', rx - 12, y + 60, 22, t.dim, { align: 'right', font: 'bold' });
         }
         /** Why boost is missing (Auto: tells which sources were tried). */
         function boostWhy() {
@@ -716,20 +996,33 @@ mgu.run({
             ].filter(Boolean));
         }
 
-        /** Misfires this driving cycle: the total big, each cylinder below (from OBD service 06). */
-        function misfireTile(cv, t, x, y, w, h, counts) {
+        /** Misfires this driving cycle, or since Reset: the total big, each cylinder below (from OBD service 06). */
+        function misfireTile(cv, t, x, y, w, h, raw) {
             const p = G.panel(cv, t, x, y, w, h, 'Misfires'), yb = p.y + p.h;       // (a bottom tile's panel goes on down)
+            const { counts, since } = misShown(raw);
             const ok = Array.isArray(counts) && counts.length, big = h > 200 ? 100 : 64;
             const total = ok ? counts.reduce((a, c) => a + (c || 0), 0) : null;
-            const col = !ok ? t.dim : total === 0 ? GO : total < 20 ? t.warn : t.crit;
+            // a healthy engine counts a few each drive; the engine unit only flags misfires at ~1-2 % of revolutions,
+            // so small counts are shown as normal (issue #191)
+            const col = !ok ? t.dim : total === 0 ? GO : total < MIS_WARN ? t.text : total < MIS_CRIT ? t.warn : t.crit;
             const tw = cv.text(ok ? String(total) : '--', x + 18, y + 52 + big * 0.78, big, col, { font: 'num' });
-            cv.text(ok ? 'this drive' : '', x + 28 + tw, y + 52 + big * 0.78, 24, t.dim);
+            const at = since ? new Date(since) : null, pad = (n) => (n < 10 ? '0' : '') + n;
+            cv.text(!ok ? '' : at ? translate('since reset') + ' ' + pad(at.getHours()) + ':' + pad(at.getMinutes()) : 'this drive',
+                x + 28 + tw, y + 52 + big * 0.78, 24, t.dim);
+            // Reset: the counts from now on (asks once more: Confirm); only while there are counts to reset
+            if (ok) {
+                G.button(cv, t, x + w - 18 - 132, y + 14, 132, 40, 'Reset', () => {
+                    saveMisBase({ counts: raw.slice(), t: Date.now() });
+                    log.info('misfire counter reset at ' + raw.join(', '));
+                    return render();
+                }, { key: 'misfire', confirm: true });
+            }
             if (!ok) { cv.text(usingDemo() ? 'no data' : fuelWhy('misfire'), x + 18, yb - G.MARGIN, 22, t.dim); return; }
             // per cylinder: a cell each along the bottom, "Cyl n" over its count; with room below the page (the
             // panel stretched) up to 16 higher, nearer the other tiles' graphs and lines
             const n = counts.length, gap = 8, cw = (w - 36 - gap * (n - 1)) / n, ch = 74, cy = yb - 12 - ch - G.clamp(yb - Math.round(y + h), 0, 16);
             counts.forEach((c, i) => {
-                const cx = x + 18 + i * (cw + gap), hit = G.isNum(c) && c > 0;
+                const cx = x + 18 + i * (cw + gap), hit = G.isNum(c) && c >= MIS_CYL_WARN;
                 cv.roundRect(cx, cy, cw, ch, 8, withAlpha(hit ? t.warn : t.track, hit ? 0.18 : 0.9));
                 cv.text((cw > 84 ? 'Cyl ' : '') + (i + 1), cx + cw / 2, cy + 26, 22, t.dim, { align: 'center', font: 'bold' });
                 cv.text(G.isNum(c) ? String(c) : '-', cx + cw / 2, cy + ch - 10, 34, !G.isNum(c) ? t.dim : hit ? t.warn : t.text, { align: 'center', font: 'num' });
@@ -751,7 +1044,7 @@ mgu.run({
             if (has) cv.text(g.unit, x + 26 + vw, base, 26, t.dim);
             // target, top right
             const r = x + w - 18;
-            cv.text(g.targetLabel, r, y + 76, 18, t.dim, { font: 'bold', spacing: 1.5, align: 'right' });
+            cv.text(g.targetLabel, r, y + 76, 18, t.dim, { font: 'bold', spacing: 0.3, align: 'right' });
             cv.text(G.isNum(tg) ? G.fmt(tg, g.decimals) : '--', r, y + 76 + (h > 200 ? 46 : 36), h > 200 ? 40 : 30, G.isNum(tg) ? t.text : t.dim, { font: 'num', align: 'right' });
             if (h > 200) {
                 // both over the last 5 minutes, on one scale
@@ -769,18 +1062,18 @@ mgu.run({
                 : !judged ? 'on target' + (G.isNum(gap) ? ' (idle)' : '')
                     : Math.abs(gap) < g.tol ? 'on target  ·  ' + (gap >= 0 ? '+' : '') + G.fmt(gap, g.decimals) + ' ' + g.unit
                         : (gap > 0 ? '+' : '') + G.fmt(gap, g.decimals) + ' ' + g.unit + (gap > 0 ? ' over target' : ' under target');
-            cv.text(sub, x + 18, yb - G.MARGIN, 22, judged && Math.abs(gap) >= g.tol ? col : t.dim, { spacing: 0.5 });
+            cv.text(sub, x + 18, yb - G.MARGIN, 22, judged && Math.abs(gap) >= g.tol ? col : t.dim, { spacing: 0.3 });
         }
 
         function drawFuel(cv, t, d) {
             fuelSeen = Date.now();
             kickFuel();
-            const pu = settings.get('pressUnit'), running = G.isNum(d.rpm) && d.rpm > 500;
+            const pu = pU(), pd = pressU(), running = G.isNum(d.rpm) && d.rpm > 500;
             const val = (k) => {
                 const fk = GROUP[k] && PAIR[GROUP[k]] ? GROUP[k] : k;
                 return usingDemo() || (fuelT[fk] && Date.now() - fuelT[fk] < 15000) ? d[k] : null;
             };
-            const dT = (x) => (G.isNum(x) ? (settings.get('tempUnit') === 'F' ? x * 1.8 : x) : null);
+            const dT = (x) => (G.isNum(x) ? (settings.get('tempUnit') === 'f' ? x * 1.8 : x) : null);
             const iatRise = G.isNum(val('iat')) && G.isNum(d.ambient) ? d.iat - d.ambient : null;
             const off = running ? '' : '  ·  engine off';
             drawTiles(cv, t, [
@@ -790,24 +1083,73 @@ mgu.run({
                 shown('hpfp') && { label: 'High pressure fuel', value: P(val('hpfp')), unit: pu, decimals: 0, history: hist.hpfp.map(P),
                     zones: running ? [{ from: -99, to: P(20), color: 'crit' }] : [],
                     sub: G.isNum(val('hpfp')) ? mm(hist.hpfp, P, 0) + off : fuelWhy('hpfp') },
-                shown('lpfp') && { label: 'Low pressure fuel', value: P(val('lpfp')), unit: pu, decimals: pu === 'psi' ? 0 : 1, history: hist.lpfp.map(P),
+                shown('lpfp') && { label: 'Low pressure fuel', value: P(val('lpfp')), unit: pu, decimals: pd[3], history: hist.lpfp.map(P),
                     zones: running ? [{ from: -99, to: P(3), color: 'crit' }, { from: P(3), to: P(4), color: 'warn' }] : [],
-                    sub: G.isNum(val('lpfp')) ? mm(hist.lpfp, P, 1) + off : fuelWhy('lpfp') },
+                    sub: G.isNum(val('lpfp')) ? mm(hist.lpfp, P, pu === 'kPa' ? 0 : 1) + off : fuelWhy('lpfp') },
                 shown('iat') && { label: 'Intake air above outside', value: dT(iatRise), unit: tU(), decimals: 0, history: hist.iatRise.map(dT),
                     zones: [{ from: dT(25), to: dT(40), color: 'warn' }, { from: dT(40), to: 999, color: 'crit' }],
                     sub: G.isNum(iatRise) ? mm(hist.iatRise, dT, 0, 'heat soak') : 'needs IAT + outside temperature' },
                 shown('timing') && { label: 'Ignition timing (before TDC)', value: val('timing'), unit: '°', decimals: 1, history: hist.timing,
                     sub: G.isNum(val('timing')) ? mm(hist.timing, (x) => x, 1) : fuelWhy('timing') },
                 shown('boostCtl') && { draw: (c, th, x, y, w, h) => pairTile(c, th, x, y, w, h, {
-                    label: 'Boost: target vs actual', targetLabel: 'TARGET', actual: P(val('boostActual')), target: P(val('boostTarget')),
-                    unit: pu, decimals: pu === 'psi' ? 1 : 2, tol: P(0.15), idle: P(0.2), why: fuelWhy('boostCtl'),
+                    label: 'Boost: target vs actual', targetLabel: 'Target', actual: P(val('boostActual')), target: P(val('boostTarget')),
+                    unit: pu, decimals: pd[2], tol: P(0.15), idle: P(0.2), why: fuelWhy('boostCtl'),
                     histA: hist.boostActual.map(P), histT: hist.boostTarget.map(P) }) },
                 shown('load') && { draw: (c, th, x, y, w, h) => pairTile(c, th, x, y, w, h, {
-                    label: 'Air charge: requested vs actual', targetLabel: 'REQUESTED', actual: val('loadActual'), target: val('loadTarget'),
+                    label: 'Air charge: requested vs actual', targetLabel: 'Requested', actual: val('loadActual'), target: val('loadTarget'),
                     unit: '%', decimals: 0, tol: 10, idle: 40, why: fuelWhy('load'),
                     histA: hist.loadActual, histT: hist.loadTarget }) },
                 shown('misfire') && { draw: (c, th, x, y, w, h) => misfireTile(c, th, x, y, w, h, usingDemo() ? d.misfire : fuelT.misfire && Date.now() - fuelT.misfire < 30000 ? live.misfire : null) },
             ].filter(Boolean));
+        }
+
+        /*
+         * Fuel mix (issue #203, with its setting): how much E85 and pump fuel to put in for a target ethanol share. The
+         * fuel in the tank is the cluster's (KombiIF, only watched with the setting on), or set by hand without it.
+         * What is in the tank now and the target are kept in the settings; Filled in remembers the mix it reached.
+         */
+        const mixOn = () => settings.get('flexBlend') === true;
+        const pageCount = () => PAGES.length + (mixOn() ? 1 : 0);
+        const num = (k, d) => (G.isNum(Number(settings.get(k))) ? Number(settings.get(k)) : d);
+        function drawMix(cv, t) {
+            const tank = num('tankSize', 60), liveL = G.isNum(tankLive) && Date.now() - tankT < 120000 && tankLive <= tank + 5 ? Math.min(tankLive, tank) : null;
+            const nowL = liveL !== null ? liveL : handL !== null ? handL : Math.round(tank / 4);
+            const nowE = num('mixNow', 10), target = num('mixTarget', 30), e85 = num('e85Share', 85), pump = num('pumpShare', 10);
+            const r = blend({ tank, now: nowL, nowE, target, e85, pump });
+            const step = (k, by, lo, hi, d) => () => { settings.set(k, Math.max(lo, Math.min(hi, num(k, d) + by))); return render(); };
+            // (the number font has digits only: the unit beside it in the text font)
+            const row = (y, label, value, unit, sub, minus, plus, key) => {
+                cv.text(label, 44, y + 30, 24, t.text, { font: 'bold' });
+                if (sub) cv.text(sub, 44, y + 58, 18, t.dim);
+                cv.text(unit, 572, y + 38, 26, t.dim, { align: 'right' });
+                cv.text(String(value), 536, y + 38, 40, t.text, { font: 'num', align: 'right' });
+                if (minus) G.button(cv, t, 590, y + 4, 64, 52, '-', minus, { key: key + '-' });
+                if (plus) G.button(cv, t, 666, y + 4, 64, 52, '+', plus, { key: key + '+' });
+            };
+            G.panel(cv, t, 24, G.TOP, 744, 468, 'The tank now');
+            row(G.TOP + 56, 'Fuel in the tank', Math.round(nowL), 'l', liveL !== null ? 'from the car, of ' + tank + ' l' : 'set by hand (the car sent none), of ' + tank + ' l',
+                liveL === null ? () => { handL = Math.max(0, nowL - 5); return render(); } : null,
+                liveL === null ? () => { handL = Math.min(tank, nowL + 5); return render(); } : null, 'mix-l');
+            row(G.TOP + 156, 'Ethanol in it now', nowE, '%', 'the mix you last filled', step('mixNow', -5, 0, 100, 10), step('mixNow', 5, 0, 100, 10), 'mix-now');
+            row(G.TOP + 256, 'Target', target, '%', 'E30 = 30 %', step('mixTarget', -5, 0, 100, 30), step('mixTarget', 5, 0, 100, 30), 'mix-target');
+            cv.text('E85 at the pump: ' + e85 + ' % ethanol, pump fuel: ' + pump + ' %, tank ' + tank + ' l (Settings)', 44, G.TOP + 392, 18, t.dim);
+            cv.text('E85 is often 70 - 85 % (less in winter): check the station\'s label.', 44, G.TOP + 420, 18, t.dim);
+            G.panel(cv, t, 784, G.TOP, 792, 468, 'To fill up' + (r.fill > 0 ? ' (' + Math.round(r.fill) + ' l)' : ''));
+            if (r.fill <= 0) cv.text(r.why || 'the tank is full', 808, G.TOP + 120, 28, t.dim, { font: 'bold' });
+            else {
+                cv.text('E85', 808, G.TOP + 110, 26, t.dim, { font: 'bold', spacing: 0.3 });
+                const w1 = cv.text(String(r.e85L.toFixed(1)), 808, G.TOP + 196, 84, t.text, { font: 'num' });
+                cv.text('l', 818 + w1, G.TOP + 196, 32, t.dim);
+                cv.text('Pump fuel', 1180, G.TOP + 110, 26, t.dim, { font: 'bold', spacing: 0.3 });
+                const w2 = cv.text(String(r.pumpL.toFixed(1)), 1180, G.TOP + 196, 84, t.text, { font: 'num' });
+                cv.text('l', 1190 + w2, G.TOP + 196, 32, t.dim);
+                cv.text('Ends at ' + r.result + ' % ethanol', 808, G.TOP + 262, 28, r.ok ? t.text : t.warn, { font: 'bold' });
+                if (!r.ok) cv.text(r.why, 808, G.TOP + 296, 20, t.warn);
+                cv.text('Put the E85 in first, it mixes as you fill the rest.', 808, G.TOP + 340, 18, t.dim);
+            }
+            G.button(cv, t, 808, G.TOP + 380, 340, 60, 'Filled in', () => { settings.set('mixNow', Math.round(r.result)); handL = null; return render(); },
+                { primary: true, key: 'mix-filled', busy: r.fill <= 0 });
+            cv.text('sets "in it now" to ' + Math.round(r.result) + ' %', 1164, G.TOP + 418, 18, t.dim);
         }
 
         function drawChassis(cv, t, d) {
@@ -817,13 +1159,14 @@ mgu.run({
             // xDrive column and tyre card when shown; the g-force card takes the space of hidden ones
             const xd = settings.get('xdrive');
             const showAwd = xd === 'on' || (xd !== 'off' && (awdSeen || usingDemo()));
-            const showTyres = shown('tyres'), right = showAwd ? 1196 : 1576;
+            // Auto: the tyre card also appears when the DSC is the first source of tyre data.
+            const showTyres = shown('tyres') || (settings.get('showTyres') !== 'off' && tpms.hasData()), right = showAwd ? 1196 : 1576;
             const gw = showTyres ? 480 : right - 24;
             // the room below the page (on the car, with no bar under it): the g-g diagram grows into it until its
             // g line ends G.MARGIN over the panel's bottom, as the tyres' and xDrive's last lines; the xDrive bars spread over it
             const room = G.pageBottom(cv) - G.BOTTOM, grow = Math.round(G.toMargin(room, 38) / 2), dx = G.toMargin(room, 28);
             G.panel(cv, t, 24, G.TOP, gw, G.BOTTOM - G.TOP, 'G-force');
-            G.gmeter(cv, t, 24 + gw / 2, 258 + grow, 164 + grow, { lat: d.gLat, long: d.gLong, trail, max: 1.5 });
+            G.gmeter(cv, t, 24 + gw / 2, 258 + grow, 164 + grow, { lat: d.gLat, long: d.gLong, trail, max: 1.5, flipLong: settings.get('flipLong') });
             if (showTyres) drawTyres(cv, t, 528, G.TOP, right - 528, G.BOTTOM - G.TOP, d);
             if (showAwd) {
                 const ax = 1220, aw = 356;
@@ -832,7 +1175,7 @@ mgu.run({
                 const mode = AWD[d.awd] || '--';
                 const hot = d.awdQual === 'FUNKTION_NICHT_VERFUEGBAR_FEHLER';
                 cv.text(mode, ax + 24, 160, 52, hot ? t.crit : t.text, { font: 'bold' });
-                if (hot) cv.text('DERATED / OFF', ax + 24, 196, 22, t.crit, { font: 'bold', spacing: 1.5 });
+                if (hot) cv.text('Derated / off', ax + 24, 196, 22, t.crit, { font: 'bold', spacing: 0.3 });
                 const sp = xdriveSplit(d), rear = sp.rear;
                 G.bar(cv, t, ax + 24, 262 + Math.round(dx / 2), aw - 48, 80, { label: 'Front', value: G.isNum(rear) ? 100 - rear : null, unit: '%', ramp: 'hot' });
                 G.bar(cv, t, ax + 24, 392 + dx, aw - 48, 80, { label: 'Rear', value: rear, unit: '%', ramp: 'hot' });
@@ -845,17 +1188,17 @@ mgu.run({
         }
 
         /** Top-down car with each tyre's pressure (against the car's target) and temperature (when shown). */
-        function drawTyres(cv, t, x, y, w, h, d) {
+        function drawTyresBase(cv, t, x, y, w, h, d) {
             const temps = shown('tyreTemp');
             const p = G.panel(cv, t, x, y, w, h, 'Tyres');
-            const unitP = settings.get('pressUnit'), dec = unitP === 'psi' ? 0 : 1;
+            const unitP = pU(), dec = pressU()[4];
             const cx = x + w / 2, top = y + 70, bh = h - 100 + G.toMargin(p.h - h, 26), bw = 150;     // rear tyres: G.MARGIN over the panel's real bottom
             // body: rounded shell, windscreen + rear window, FRONT marker
             cv.roundRect(cx - bw / 2, top, bw, bh, 52, withAlpha(t.track, 0.9));
             cv.strokeRoundRect(cx - bw / 2, top, bw, bh, 52, 3, t.tick);
             cv.roundRect(cx - bw / 2 + 18, top + bh * 0.24, bw - 36, 34, 12, withAlpha(t.tick, 0.45));
             cv.roundRect(cx - bw / 2 + 22, top + bh * 0.70, bw - 44, 26, 10, withAlpha(t.tick, 0.35));
-            cv.text('FRONT', cx, top + 36, 20, t.dim, { align: 'center', font: 'bold', spacing: 1 });
+            cv.text('Front', cx, top + 36, 20, t.dim, { align: 'center', font: 'bold', spacing: 0.3 });
             const tyw = 34, tyh = 84, big = w > 900;
             const corners = [['FL', -1, top + 30], ['FR', 1, top + 30], ['RL', -1, top + bh - 30 - tyh], ['RR', 1, top + bh - 30 - tyh]];
             for (const [k, side, ty] of corners) {
@@ -877,17 +1220,100 @@ mgu.run({
             }
         }
 
+        /** Auto: details only once TPMS diagnostic data is there (demo: always, for the preview). */
+        function tyreDetailsOn() {
+            const s = settings.get('showTyreDetails');
+            return s === 'on' || (s !== 'off' && (usingDemo() || tpms.hasData()));
+        }
+
+        /** The tyre card: exactly the old drawing when details are off, the extended one when on. */
+        function drawTyres(cv, t, x, y, w, h, d) {
+            if (tyreDetailsOn()) drawTyresDetail(cv, t, x, y, w, h, d);
+            else drawTyresBase(cv, t, x, y, w, h, d);
+        }
+
+        /**
+         * The old tyre card plus the RDC sensor detail per wheel in a left-aligned column, same for
+         * all four wheels (no left/right mirroring): BAT (DC98..DC9B STAT_RESTLEBENSDAUER_WERT)
+         * above the pressure, then target pressure, then temperature. No sensor ID, wheel state or
+         * communication text is drawn; the pressure / target colouring stays the same.
+         */
+        function drawTyresDetail(cv, t, x, y, w, h, d) {
+            const temps = shown('tyreTemp');
+            const p = G.panel(cv, t, x, y, w, h, 'Tyres');
+            const unitP = pU(), dec = pressU()[4];
+            const cx = x + w / 2, top = y + 70, bh = h - 100 + G.toMargin(p.h - h, 26), bw = 150;
+            // body: same shell, windscreen + rear window, FRONT marker as the plain card
+            cv.roundRect(cx - bw / 2, top, bw, bh, 52, withAlpha(t.track, 0.9));
+            cv.strokeRoundRect(cx - bw / 2, top, bw, bh, 52, 3, t.tick);
+            cv.roundRect(cx - bw / 2 + 18, top + bh * 0.24, bw - 36, 34, 12, withAlpha(t.tick, 0.45));
+            cv.roundRect(cx - bw / 2 + 22, top + bh * 0.70, bw - 44, 26, 10, withAlpha(t.tick, 0.35));
+            cv.text('Front', cx, top + 36, 20, t.dim, { align: 'center', font: 'bold', spacing: 0.3 });
+            const tyw = 34, tyh = 84, big = w > 900;
+            const frontDrop = 24;
+            const corners = [['FL', -1, top + 30 + frontDrop], ['FR', 1, top + 30 + frontDrop],
+                ['RL', -1, top + bh - 30 - tyh], ['RR', 1, top + bh - 30 - tyh]];
+            const linkDown = !link.p || !link.available;
+            const view = usingDemo() ? null : tpms.snapshot({ linkDown });
+            const detail = (k) => (usingDemo() ? d.tpms && d.tpms[k] : view && view.wheels[k]);
+            const batCol = (b) => !b || !b.available ? t.dim : b.level === 'critical' ? t.crit : b.level === 'low' ? t.warn : b.level === 'ok' ? GO : t.dim;
+            const wheels = corners.map(([k, side, ty]) => {
+                const wd = detail(k) || null;
+                // pressure / temperature: the diagnostic value when it is there, else the car's own signal
+                // the car's own tyre values first (its TPMS signal), the tyre sensor's block from the DSC while it has none
+                const own = (key, alt) => (G.isNum(d[key]) ? d[key] : wd && G.isNum(wd[alt]) ? wd[alt] : d[key]);
+                const prBar = own('p' + k, 'pressureBar'), tgtBar = own('pt' + k, 'targetBar'), temp = own('t' + k, 'tempC');
+                const pr = Pt(prBar), tgt = Pt(tgtBar);
+                // pressure: big, coloured against the target (unchanged)
+                let pc = G.isNum(pr) ? t.text : t.dim;
+                if (G.isNum(pr) && G.isNum(tgt) && tgt > 0) { const r = pr / tgt; pc = r < 0.85 ? t.crit : r < 0.93 || r > 1.15 ? t.warn : GO; }
+                const tc = !temps ? (G.isNum(pr) ? pc : t.tick) : !G.isNum(temp) ? t.tick : temp < 20 ? t.cold : temp > 105 ? t.crit : temp > 90 ? t.warn : t.accent;
+                const tx0 = side < 0 ? cx - bw / 2 - tyw - 8 : cx + bw / 2 + 8;
+                const ps = G.fmt(pr, dec), size = (big ? 72 : 56) + (temps ? 0 : 16), py = ty + (temps ? 52 : 62);
+                const targetStr = G.isNum(tgt) ? 'target ' + G.fmt(tgt, dec) : 'no target';
+                const tempStr = temps ? (G.isNum(temp) ? G.fmt(T(temp), 0) + tU() : '--' + tU()) : '';
+                const tempCol = G.isNum(temp) ? tc : t.dim;
+                const bat = wd && wd.batteryLife ? wd.batteryLife : null;
+                const batLabel = bat && bat.available && bat.text ? 'BAT ' + bat.text : 'BAT --';
+                const numW = cv.textWidth(ps, size, { font: 'num' });
+                const unitStr = ' ' + unitP, unitW = cv.textWidth(unitStr, 24);
+                const lineW = Math.max(
+                    cv.textWidth(batLabel, 22, { font: 'bold' }),
+                    numW + unitW,
+                    cv.textWidth(targetStr, 22),
+                    temps ? cv.textWidth(tempStr, 26, { font: 'bold' }) : 0);
+                return { side, ty, tx0, ps, size, py, pc, tc, targetStr, tempStr, tempCol, bat, batLabel, unitStr, numW, lineW };
+            });
+            // one column width for all four wheels keeps the left edge identical on both sides and both axles
+            const columnW = Math.max(...wheels.map((q) => q.lineW));
+            wheels.forEach((q) => {
+                const { side, ty, tx0, ps, size, py, pc, tc: tyreCol, targetStr, tempStr, tempCol, bat, batLabel, unitStr } = q;
+                cv.roundRect(tx0, ty, tyw, tyh, 10, tyreCol);
+                for (let i = 1; i < 4; i++) cv.fillRect(tx0 + 6, ty + i * tyh / 4, tyw - 12, 2, withAlpha(t.bg, 0.35));
+                const edge = side < 0 ? tx0 - 26 : tx0 + tyw + 26;
+                const bx = side < 0 ? edge - columnW : edge;
+                // BAT above the pressure, clear of the big pressure glyphs (top ~ size * 0.75)
+                const batY = Math.min(ty - 4, py - Math.ceil(size * 0.75) - 8);
+                cv.text(batLabel, bx, batY, 22, batCol(bat), { align: 'left', font: 'bold' });
+                const pw = cv.text(ps, bx, py, size, pc, { align: 'left', font: 'num' });
+                cv.text(unitStr, bx + pw, py, 24, t.dim, { align: 'left' });
+                cv.text(targetStr, bx, py + 30, 22, t.dim, { align: 'left' });
+                if (temps) cv.text(tempStr, bx, ty + 118, 26, tempCol, { align: 'left', font: 'bold' });
+            });
+        }
+
         async function render() {
             const t = ctx.theme(), d = data();
             const cv = ctx.canvas(W, H).clear(t.bg);
-            [drawEngine, drawThermal, drawFuel, drawChassis][page](cv, t, d);
+            if (page >= pageCount()) page = 0;
+            [drawEngine, drawThermal, drawFuel, drawChassis, drawMix][page](cv, t, d);
             header(cv, t);
             if (!render.n) { render.n = 1; log.info('first frame drawn'); }
             await ui.image('MAIN_GFX', cv);
         }
 
-        ui.onClick('BTN_PAGE', () => { page = (page + 1) % PAGES.length; return render(); });
-        ui.onClick('BTN_PREV', () => { page = (page + PAGES.length - 1) % PAGES.length; return render(); });
+        ui.onClick('BTN_PAGE', () => { page = (page + 1) % pageCount(); return render(); });
+        ui.onClick('BTN_PREV', () => { page = (page + pageCount() - 1) % pageCount(); return render(); });
         ctx.onTab((i) => { page = i; return render(); });
         // every screen refresh (60 fps) with the GPU renderer; 10 fps in software (PNG frames)
         ctx.loop('MAIN', 10, render);

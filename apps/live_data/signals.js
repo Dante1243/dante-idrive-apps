@@ -10,7 +10,8 @@
  *   lim: [lo, hi] a value outside is no data; s16: the raw value is a signed 16 bit number;
  *   e: { enum name or number: text } (null = no data; other names are shown in words);
  *   fn(struct) -> { n, u } / { text } / { bad }: the value from the whole struct instead of one member;
- *   alt: [{ i, f, m, fn }] other fields that carry the same value (the newest one is shown);
+ *   alt: [{ i, f, m, fn, fb }] other fields that carry the same value (the newest one is shown); fb: a fallback, shown
+ *   only while the other fields give no readable value (one that comes far more often would always be the newest);
  *   calc(get) -> the value from other values (get(id) = their { n, u } or null);
  *   raw: BMW's scaling isn't known yet: the raw number is shown (x: as hex), the log has it for calibrating;
  *   q: the scaling is a best guess (marked "scale?" on screen) - check it against the engine unit or the
@@ -18,9 +19,19 @@
  * Known scalings: BMW's own (M Laptimer's TypeConverters, x_call's converters); M Vitals for the rest.
  */
 const CDS = 'de.bmw.infotainment.vehicle.CDS', CDS2 = 'de.bmw.infotainment.vehicle.CDS2', V2 = 'de.bmw.infotainment.vehicle.Vehicle2';
+// the car's display units (Vehicle.statusNewCurrentUnitsStatusExt, set by main.js): the sport display's boost and the
+// tyre pressures come in the car's pressure unit; shown here in bar
+const units = { press: null };
+const PRESS_UNITS = { 1: 'BAR', 2: 'KPA', 3: 'PSI' };
+const pressUnitOf = (x) => PRESS_UNITS[x] || (['BAR', 'KPA', 'PSI'].indexOf(x) >= 0 ? x : null);
+// boost: 0.01 bar or 1 kPa a step, 0.1 psi a step (issue #186); tyres: 0.1 bar / kPa / psi a step
+const boostK = () => (units.press === 'PSI' ? 0.1 / 14.5038 : 0.01);
+const tyreK = () => (units.press === 'PSI' ? 0.1 / 14.5038 : units.press === 'KPA' ? 0.001 : 0.1);
 const KOMBI = 'de.bmw.infotainment.KombiIF', FES = 'de.bmw.infotainment.drivingexcitement.FES', TPMS = 'de.bmw.infotainment.vehicle.TPMS';
 const VI = 'de.bmw.infrastructure.VehicleInformation', ENV = 'de.bmw.infrastructure.EnvironmentalInformation';
 const PEDAL = 'de.bmw.powertrain.AcceleratorPedal', PT = 'de.bmw.powertrain.Powertrain';
+// the cluster's own display data (what it and the head-up display show): its gear (#301)
+const DDS = 'de.bmw.infotainment.displaydataserver.DisplayDataServer', DDS2 = 'de.bmw.infotainment.displaydata.DisplayDataServer2';
 const STEER = 'de.bmw.chassis.SteeringAngle', VM = 'de.bmw.chassis.VehicleModel', DSC = 'de.bmw.chassis.VehicleStabilizationManagement';
 const G0 = 9.80665;
 
@@ -53,6 +64,24 @@ function gearbox(v) {
     if (!stage) return { bad: true };
     return { text: stage + (stage === 'D' && gear ? gear : '') };
 }
+/** the gear the cluster shows (Powertrain.dataDisplayGearboxSecure, as kit/runtime/car.js displayGearOf): dummy1 the gear
+ * (_1_P_GANG .. = 1..9), dummy4 the position (P = 1, R = 2, N = 3, D = 4). A manual's only gear (issue #301). */
+function displayGear(v) {
+    const pos = { P: 'P', R: 'R', N: 'N', D: 'D', 1: 'P', 2: 'R', 3: 'N', 4: 'D' }[v.dummy4], g = v.dummy1;
+    const m = /^_(\d)_P_+GANG$/.exec(String(g)), n = typeof g === 'number' ? (g >= 1 && g <= 9 ? g : null) : m ? Number(m[1]) : null;
+    if (pos && pos !== 'D') return { text: pos };
+    if (n) return { text: (pos || '') + n };
+    return { bad: true };
+}
+/** the gear in the cluster's display data (DisplayDataServer currentGear, as kit/runtime/car.js dataGearOf): 3 neutral,
+ * 100 first gear ... 108 ninth; learned from a G8x manual (issue #301), other numbers not known yet */
+function dataGear(v) {
+    let n = v.currentGear;
+    if (typeof n === 'string' && /^\d+$/.test(n)) n = Number(n);
+    if (n === 3) return { text: 'N' };
+    if (typeof n === 'number' && n >= 100 && n <= 108) return { text: String(n - 99) };
+    return { bad: true };
+}
 const unitOf = (x, map) => map[x] || '';
 const CONS = { VERBRAUCH_IN_L_S_100KM: 'l/100km', VERBRAUCH_IN_MPG_UK: 'mpg', VERBRAUCH_IN_MPG_US: 'mpg US', VERBRAUCH_IN_KM_S_L: 'km/l', 1: 'l/100km', 2: 'mpg', 3: 'mpg US', 4: 'km/l' };
 const SPEEDS = { KM_S_H__KM: 'km/h', MPH__MLS: 'mph', 1: 'km/h', 2: 'mph' };
@@ -68,8 +97,8 @@ const GROUPS = [
         { id: 'torquePct', name: 'Torque, % of maximum (sport display)', i: FES, f: 'statusVehicleDynamicEngine', m: 'displaySportEngineTorque', u: '%', d: 0, bad: [255] },
         { id: 'powerMax', name: 'Maximum power (sport display)', i: FES, f: 'statusVehicleDynamicEngineMaxValue', m: 'displayMaximumValuePower', raw: true, bad: [65535] },
         { id: 'torqueMax', name: 'Maximum torque (sport display)', i: FES, f: 'statusVehicleDynamicEngineMaxValue', m: 'displayMaximumValueTorque', raw: true, bad: [65535] },
-        { id: 'boost', name: 'Boost (sport display)', i: FES, f: 'statusSwitchDriveDynamicSport2', m: 'displayBoostPressure', k: 0.01, u: 'bar', d: 2, bad: [255], q: true },
-        { id: 'boostMax', name: 'Boost peak (sport display)', i: FES, f: 'statusSwitchDriveDynamicSport2', m: 'displayMaximumValueBoostPressure', k: 0.01, u: 'bar', d: 2, bad: [255], q: true },
+        { id: 'boost', name: 'Boost (sport display)', i: FES, f: 'statusSwitchDriveDynamicSport2', m: 'displayBoostPressure', k: boostK, u: 'bar', d: 2, bad: [255], q: true },
+        { id: 'boostMax', name: 'Boost peak (sport display)', i: FES, f: 'statusSwitchDriveDynamicSport2', m: 'displayMaximumValueBoostPressure', k: boostK, u: 'bar', d: 2, bad: [255], q: true },
         { id: 'pedal', name: 'Accelerator pedal', i: PEDAL, f: 'AngleAcceleratorPedal', m: 'actualValueAngleAcceleratorPedal', k: 0.025, u: '%', d: 0, lim: [-2, 102], q: true },
         { id: 'coolant', name: 'Coolant', i: CDS, f: 'statusEngineTemperature', m: 'temperatureEngineDrive', o: -48, u: '°C', d: 0, bad: [255] },
         { id: 'oil', name: 'Engine oil', i: CDS, f: 'statusEngineTemperature', m: 'temperatureEngineOilDrive', o: -48, u: '°C', d: 0, bad: [255] },
@@ -106,7 +135,10 @@ const GROUPS = [
     ] },
     { group: 'Driving', items: [
         { id: 'speed', name: 'Speed', i: V2, f: 'statusCarSpeed2', m: 'speedVehicleCentreOfGravity', k: 0.015625, u: 'km/h', d: 0, bad: [65535] },
-        { id: 'gear', name: 'Gear', i: VI, f: 'DataPowerTrain2', fn: selection, alt: [{ i: VI, f: 'statusGearboxDrive', fn: gearbox }] },
+        { id: 'gear', name: 'Gear', i: VI, f: 'DataPowerTrain2', fn: selection, alt: [{ i: VI, f: 'statusGearboxDrive', fn: gearbox }, { i: PT, f: 'dataDisplayGearboxSecure', fn: displayGear },
+            { i: DDS, f: 'functionalLibraryData', fn: dataGear, fb: true }] },
+        // (raw, with details only: the numbers as they come; main.js logs each change)
+        { id: 'gearDisp', name: 'Gear (display data)', i: DDS2, f: 'functionalLibraryData', m: 'gear', raw: true, alt: [{ i: DDS, f: 'functionalLibraryData', m: 'currentGear' }] },
         { id: 'mode', name: 'Driving mode', i: FES, f: 'statusFESVehicleDynamicSwitchHMI', m: 'actualValueModeDrivingExperience', e: { SPORT_DYNAMIC: 'Sport', SPORT_EXPERT: 'Sport plus', ECO_PRO_EFFICIENT: 'Eco pro', 1: 'Sport', 2: 'Sport plus', 3: 'Sport individual', 4: 'Comfort', 5: 'Comfort plus', 6: 'Comfort individual', 7: 'Eco pro', 8: 'Eco pro plus', 9: 'Eco pro individual', 10: 'Adaptive', 0: null, 61: null, 62: null, 63: null } },
         { id: 'gLong', name: 'Acceleration, forward', i: CDS2, f: 'statusLongitudinalAccelerationMassCenter', m: 'longitudinalAccelerationCentreOfGravity', k: 0.002 / G0, o: -65 / G0, u: 'g', d: 2, bad: [65535] },
         { id: 'gLat', name: 'Acceleration, sideways', i: CDS2, f: 'statusLateralAccelerationMassCenter', m: 'lateralAccelerationCentreOfGravity', k: 0.002 / G0, o: -65 / G0, u: 'g', d: 2, bad: [65535] },
@@ -123,13 +155,13 @@ const GROUPS = [
             0: 'below minimum', 1: 'at minimum', 2: '1/4', 3: '2/4', 4: '3/4', 5: 'full', 6: 'above full', 7: 'overfilled', 13: 'OK', 14: 'measuring', 15: null } },
     ] },
     { group: 'Tyres', items: [].concat(
-        // 0.1 bar a step, 65532 and up = no value (x_call); temperatures in °C + 40 (M Vitals, seen on a car)
+        // 0.1 a step in the car's pressure unit (shown in bar), 65532 and up = no value (x_call); temperatures in °C + 40 (M Vitals, seen on a car)
         corner('Tyre pressure', [['pFL', 'actualValuePressureTyreFLH'], ['pFR', 'actualValuePressureTyreFRH'], ['pRL', 'actualValuePressureTyreRLH'], ['pRR', 'actualValuePressureTyreRRH']],
-            { i: TPMS, f: 'statusTyrePressure', k: 0.1, u: 'bar', d: 1, max: 65532 }),
+            { i: TPMS, f: 'statusTyrePressure', k: tyreK, u: 'bar', d: 1, max: 65532 }),
         corner('Tyre temperature', [['tFL', 'actualValueTemperatureTyreFLH'], ['tFR', 'actualValueTemperatureTyreFRH'], ['tRL', 'actualValueTemperatureTyreRLH'], ['tRR', 'actualValueTemperatureTyreRRH']],
             { i: TPMS, f: 'statusTyreTemperature', o: -40, u: '°C', d: 0, bad: [65535], lim: [-40, 150] }),
         corner('Tyre pressure target', [['ptFL', 'targetPressureTyreFLH'], ['ptFR', 'targetPressureTyreFRH'], ['ptRL', 'targetPressureTyreRLH'], ['ptRR', 'targetPressureTyreRRH']],
-            { i: TPMS, f: 'statusTargetTyrePressure', k: 0.1, u: 'bar', d: 1, max: 65532 })) },
+            { i: TPMS, f: 'statusTargetTyrePressure', k: tyreK, u: 'bar', d: 1, max: 65532 })) },
     // sent on the car's own networks; whether the head unit gets them, and their scaling, is still to be seen
     { group: 'Chassis (raw numbers)', items: [].concat(
         corner('Wheel speed', [['wFL', 'actualValueRPMWheelFLH'], ['wFR', 'actualValueRPMwheelFRH'], ['wRL', 'actualValueRPMWheelRLH'], ['wRR', 'actualValueRPMWheelRRH']],
@@ -147,7 +179,7 @@ const GROUPS = [
 const ITEMS = {};
 GROUPS.forEach((g) => g.items.forEach((it) => { ITEMS[it.id] = it; }));
 /** where a value comes from: [{ i, f, m, fn }] (the first, then the alternatives) */
-const sourcesOf = (it) => (it.i ? [{ i: it.i, f: it.f, m: it.m, fn: it.fn }].concat((it.alt || []).map((a) => ({ i: a.i, f: a.f, m: a.m || it.m, fn: a.fn || (a.m ? null : it.fn) }))) : []);
+const sourcesOf = (it) => (it.i ? [{ i: it.i, f: it.f, m: it.m, fn: it.fn }].concat((it.alt || []).map((a) => ({ i: a.i, f: a.f, m: a.m || it.m, fn: a.fn || (a.m ? null : it.fn), fb: !!a.fb }))) : []);
 /** every interface and field these values need: { iface: [field] } (what app.json "signals" must list) */
 function fields() {
     const out = {};
@@ -160,6 +192,21 @@ function fields() {
 // the interface's last name, the long ones shortened (the source column on screen)
 const SHORT = { VehicleStabilizationManagement: 'DSC', VehicleInformation: 'VehicleInfo', EnvironmentalInformation: 'Environment' };
 const short = (iface) => { const n = iface.split('.').pop(); return SHORT[n] || n; };
+
+/**
+ * The source a value is shown from: the newest field that came ({ s, x }, store = { 'iface field': { v, t } }), else null.
+ * Fallbacks (fb) only when the newest other one gives no readable value (or none came), then the newest readable fallback.
+ */
+function pick(it, store) {
+    let best = null, fb = null;
+    sourcesOf(it).forEach((s) => {
+        const x = store[s.i + ' ' + s.f];
+        if (!x) return;
+        if (!s.fb) { if (!best || x.t > best.x.t) best = { s, x }; } else if ((!fb || x.t > fb.x.t) && !value(it, s, x.v).bad) fb = { s, x };
+    });
+    if (fb && (!best || value(it, best.s, best.x.v).bad)) return fb;
+    return best || null;
+}
 
 /** one value from the struct of a field: { n, u } / { n, raw, x } / { text } / { bad: true } */
 function value(it, src, v) {
@@ -177,7 +224,7 @@ function value(it, src, v) {
     if ((it.bad && it.bad.indexOf(raw) >= 0) || (it.max !== undefined && raw >= it.max)) return { bad: true };
     if (it.raw) return { n: raw, raw: true, x: !!it.x };
     if (it.s16 && raw >= 32768) raw -= 65536;
-    const n = raw * (it.k === undefined ? 1 : it.k) + (it.o || 0);
+    const n = raw * (it.k === undefined ? 1 : typeof it.k === 'function' ? it.k() : it.k) + (it.o || 0);
     if (it.lim && (n < it.lim[0] || n > it.lim[1])) return { bad: true };
     return { n, u: typeof it.u === 'function' ? it.u(v) : it.u };
 }
@@ -271,4 +318,4 @@ function demo(s, t, st) {
     ];
 }
 
-module.exports = { GROUPS, ITEMS, POLL, sourcesOf, fields, short, value, words, Flow, demo };
+module.exports = { GROUPS, ITEMS, POLL, sourcesOf, pick, fields, short, value, words, Flow, demo, units, pressUnitOf };

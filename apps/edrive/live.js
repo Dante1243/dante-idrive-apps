@@ -13,7 +13,7 @@
  *            from the pack (that minus the on-board baseline, learned with the climate off), or
  *            the climate unit's own figures
  *
- *   Home-screen widget (app.json startWidget): power, state, V / A, charge, cells and this drive
+ *   Home-screen widget (app.json startWidget): power, state, range left, charge, cells and this drive
  *
  * The battery values come from the battery unit (SME) with UDS ReadDataByIdentifier over eDrive's
  * diagnostic link (sh.diag, sh.reader; one request at a time through sh.exclusive); identifiers
@@ -27,9 +27,12 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { Canvas, withAlpha } = require('./kit/canvas');
+const { ScaledCanvas, withAlpha } = require('./kit/canvas');
 const G = require('./kit/gauges');
 const { hex } = require('./kit/diag');
+const { t: translate, plural } = require('./kit/i18n');
+const { FastKw } = require('./fastkw');
+const { speedBandOf } = require('./range');
 
 const W = 1600, H = 520;
 const GO = '#2fd27a';
@@ -37,6 +40,11 @@ const IDLE_KW = 0.3;              // below this either way the pack is idle
 const SHOWN_MS = 3000;            // the screen counts as shown when drawn this recently
 const POWER_S = 0.1;              // power read while shown: as fast as the car answers
 const BG_POWER_S = 2;             // power read in the background (drive totals) at most this often
+/* Another app showing the battery's power or charge (Cluster functions' HUD / cluster panel) asks for it here:
+ * { t, power, soc }, renewed each second while it shows them. While fresh, the power is read as fast as while
+ * shown, and the charge with the slow reads, with the app closed too. */
+const WANTED = '/tmp/mgu-edrive-wanted.json', WANTED_FRESH_MS = 3000;
+const CI_DIR = '/dev/shm/cluster-info';    // Cluster Info's shared folder (eroobeeroo/idrive7-cluster-info)
 const TRACE_S = 120;              // power trace on the Battery page
 const SEAT_KW = [0, 0.04, 0.07, 0.1];   // seat heating per level 0..3 (estimate)
 const WHEEL_KW = 0.06;                  // steering-wheel heating (estimate)
@@ -63,7 +71,7 @@ class Demo {
         const v = 352 - kw * 0.12;
         return {
             kw, v, a: -kw * 1000 / v, speed: standing ? 0 : 55 + 20 * Math.sin(s / 9), engine: false,
-            soc: 64 - (s / 60) % 30, cellV: demoCells(s), cellT: { min: 21.4 + 2.5 * Math.sin(s / 500), max: 23.9 + 2.8 * Math.sin(s / 500), avg: 22.5 + 2.6 * Math.sin(s / 500) },
+            soc: 64 - (s / 60) % 30, cellSoc: { min: 63.6 - (s / 60) % 30, max: 64.3 - (s / 60) % 30 }, cellV: demoCells(s), cellT: { min: 21.4 + 2.5 * Math.sin(s / 500), max: 23.9 + 2.8 * Math.sin(s / 500), avg: 22.5 + 2.6 * Math.sin(s / 500) },
             coolant: 20.8 + 2 * Math.sin(s / 520),
             limits: { chargeA: 165, dischargeA: 330 }, ambient: 29, climate: 'ac', blower: 4, blowerTop: 8,
             acKw: 1.15 + 0.2 * Math.sin(s / 7), seats: { DR: 1 }, wheel: false,
@@ -89,10 +97,19 @@ module.exports = function live(ctx, sh) {
     process.on('exit', () => { if (JSON.stringify(st) !== saved) save(); });
 
     /* ---------- this part's own values (the battery unit's); the car's are eDrive's (L) ---------- */
-    const live = { v: null, vT: 0, a: null, kw: null, kwT: 0, soc: null, cellV: null, cellT: null, coolant: null, limits: null, slowT: {} };
+    const live = { v: null, vT: 0, a: null, kw: null, kwT: 0, soc: null, cellSoc: null, cellV: null, cellT: null, coolant: null, limits: null, slowT: {} };
+
+    /* ---------- the power as fast as the car's eDRIVE needle (fastkw.js), learned from the readings below ----------
+     * eDrive's signal handler gives each needle here (L.needleFn); setting "kwFast": fast, or the readings only */
+    const fast = new FastKw();
+    const fastOn = () => settings.get('kwFast') !== 'readings';
+    L.needleFn = (drive, recup) => { fast.needle(drive, recup, Date.now()); if (fastOn() && sh.onPower) sh.onPower(); };
 
     /* ---------- UDS: candidates with several fields on one reply ---------- */
-    const pick = {};
+    // the candidate that answered each value, kept across starts (in live.json once one has answered): the next start
+    // asks that one first
+    const pick = Object.assign({}, st.pick || {});
+    Object.defineProperty(st, 'pick', { enumerable: true, configurable: true, get: () => (Object.keys(pick).length ? pick : undefined) });
     const fieldsOf = (c) => (c.array ? ['min', 'max', 'avg'] : Object.keys(c.fields || {}));
     // short waits: one request that hangs holds the link for every read behind it (the power read too).
     // The kit's defaults (busy: 1-4 s pauses, "response pending": 10 s, transport call: 8 s) are for one-off reads
@@ -113,8 +130,10 @@ module.exports = function live(ctx, sh) {
                 const v = raw * (f.factor == null ? 1 : f.factor) + (f.offset || 0);
                 cells.push((f.min != null && v < f.min) || (f.max != null && v > f.max) ? null : v);
             }
+            // the slots after the last cell (E554 has 112, filled up with 7FFF) are not cells
+            while (cells.length && cells[cells.length - 1] === null) cells.pop();
             const ok = cells.filter(G.isNum);
-            if (ok.length < cells.length / 2) return null;
+            if (!ok.length || ok.length < cells.length / 2) return null;
             out.cells = cells;
             out.min = Math.min(...ok); out.max = Math.max(...ok); out.avg = ok.reduce((a, v) => a + v, 0) / ok.length;
             out.minAt = cells.indexOf(out.min) + 1; out.maxAt = cells.indexOf(out.max) + 1;
@@ -135,11 +154,33 @@ module.exports = function live(ctx, sh) {
         return out;
     }
     /** A value's candidates, starting with the one that answered last. */
+    /** The candidates in turn, from the one that answered last. Once one has answered, a miss (the car skips a reply
+     *  now and then) asks only that one: the others would each wait out their timeout, and held the link ~2 s. After
+     *  GROUP_MISSES misses in a row the others are tried again. */
+    const GROUP_MISSES = 5, answered = {};
     async function readGroup(name, list) {
         list = list || [];
         const start = pick[name] || 0;
+        if (answered[name] > 0 && answered[name] <= GROUP_MISSES && start < list.length) {
+            const v = await readFields(list[start]);
+            answered[name] = v ? 1 : answered[name] + 1;
+            return v;
+        }
         for (let k = 0; k < list.length; k++) {
             const i = (start + k) % list.length, v = await readFields(list[i]);
+            if (v) { pick[name] = i; answered[name] = 1; return v; }
+        }
+        answered[name] = 0;
+        return null;
+    }
+    /** readGroup with each candidate in a turn of its own on the link: a power read can go between them, so candidates
+     *  that don't answer (each waits out its timeout) never hold the link for all of them. */
+    async function readTurns(name, list) {
+        list = list || [];
+        const start = pick[name] || 0;
+        for (let k = 0; k < list.length; k++) {
+            const i = (start + k) % list.length;
+            const v = await exclusive(() => readFields(list[i]).catch((e) => { log.warn(name + ': ' + e); return null; }), false, name + ' ' + list[i].did);
             if (v) { pick[name] = i; return v; }
         }
         return null;
@@ -162,53 +203,135 @@ module.exports = function live(ctx, sh) {
         }
         return now - lastActiveT < IDLE_AFTER_MOVE;
     };
-    const inUse = () => driving() || Date.now() - lastUserT < IDLE_AFTER_USER;
+    // (never while the car is locked and left: main.js, its VehicleCondition)
+    // in use: driven, the ignition on (diagnosis, standing: the car's state 7 and up), or the app used lately
+    const inUse = () => !L.left && (driving() || L.cond >= 7 || Date.now() - lastUserT < IDLE_AFTER_USER);
     const touched = () => { const was = inUse(); lastUserT = Date.now(); if (!was) { log.info('in use again (user)'); schedulePower(); readSlow(); } };
     // a live page drawn after a pause: it was just opened
     const drawn = () => { const opened = Date.now() - lastDrawT > 5000; lastDrawT = Date.now(); if (opened) touched(); };
     // the app's screen, or its home-screen widget (only while driving): either one gets the fast power reads
     const shown = () => inUse() && (Date.now() - lastDrawT < SHOWN_MS || (!!(ctx.widget && ctx.widget.active()) && driving()));
+    // what another app asks for (WANTED), looked at no more than twice a second
+    let wantedT = 0, wantedV = {};
+    const wanted = () => {
+        const now = Date.now();
+        if (now - wantedT > 500) {
+            wantedT = now;
+            try { const w = JSON.parse(fs.readFileSync(WANTED, 'utf8')); wantedV = w && now - w.t < WANTED_FRESH_MS ? w : {}; } catch (e) { wantedV = {}; }
+            // Cluster Info and its family (eroobeeroo/idrive7-cluster-info) ask in their folder: wanted*.json { t, power }
+            if (!wantedV.power) {
+                try {
+                    fs.readdirSync(CI_DIR).filter((n) => /^wanted(-[\w.-]+)?\.json$/.test(n)).forEach((n) => {
+                        try { const w = JSON.parse(fs.readFileSync(path.join(CI_DIR, n), 'utf8')); if (w && now - w.t < WANTED_FRESH_MS && w.power) wantedV = Object.assign({}, wantedV, { power: true, ci: true }); } catch (e) { /* half written */ }
+                    });
+                } catch (e) { /* no such folder: no Cluster Info */ }
+            }
+        }
+        return wantedV;
+    };
 
     /* ---------- power: fast reads, drive totals, traces ---------- */
     const trip = { out: 0, regen: 0, charged: 0, climate: 0, peakOut: 0, peakIn: 0, since: Date.now() };
     const trace = [];
     const push = (arr, keep, v) => { const now = Date.now(); arr.push([now, v]); while (arr.length && now - arr[0][0] > keep * 1000) arr.shift(); };
     let iFail = 0, iTry = 0, vTick = 0, iOk = false, pMiss = 0, pLogT = 0;
+    // the pack voltage: the candidate asked next, rounds without an answer. No candidate answered at an earlier start
+    // (st.noV): asked again after 30 s, not three rounds first
+    let vAt = pick.hvV || 0, vMiss = st.noV ? 3 : 0, vTry = st.noV ? Date.now() : 0;
+    /* Fully electric without a voltage reading (neither the battery unit nor the car's signal): the pack voltage
+     * from the charge, between config.battery.packV.empty and .full - enough for the power's kW (a few % off under
+     * load); shown with "~". */
+    function estV() {
+        const pv = cfg.packV;
+        if (!pv || !(sh.isBev && sh.isBev()) || !G.isNum(pv.empty) || !G.isNum(pv.full)) return null;
+        const s = G.isNum(live.soc) ? live.soc : L.soc;
+        return G.isNum(s) ? pv.empty + (pv.full - pv.empty) * G.clamp(s, 0, 100) / 100 : null;
+    }
     /* measured consumption: the battery's own energy (out - regen) per km driven with the engine off,
      * standing in traffic included - over the last USE_KM km (st.use, kept across restarts) and the
      * last minute (useNow). This is what "range at this rate" on the Energy page divides by. */
     const USE_KM = 10, NOW_S = 60, useNow = [];
     const KW_KEEP = 15000;           // a missed power read: the last value stays (dimmed) this long
-    function onPower(kw, now) {
+    const emptyLearnBatch = () => ({ km: 0, totalKwh: 0, climateKwh: 0, h: 0, speeds: {}, mixedClimate: false,
+        climateState: null, climateKnown: true, comfortKw: 0, comfortKwh: 0 });
+    const validLearnBatch = (b) => b && G.isNum(b.km) && G.isNum(b.totalKwh) && G.isNum(b.climateKwh)
+        && G.isNum(b.h) && G.isNum(b.comfortKw) && G.isNum(b.comfortKwh) && typeof b.mixedClimate === 'boolean'
+        && typeof b.climateKnown === 'boolean' && b.speeds && typeof b.speeds === 'object';
+    if (!validLearnBatch(st.learnBatch)) st.learnBatch = emptyLearnBatch();
+    let flushLearnBatch = false;
+    function onPower(kw, now, taken) {
         // a gap in the power readings while shown: say how many were missed and how often the link was held
         if (live.kwT && now - live.kwT > 3000 && shown()) log.warn('power gap ' + (now - live.kwT) + ' ms' + (pMiss ? ', ' + pMiss + ' missed so far' : '') + ', stalls ' + (exclusive.stalls || 0));
         if (live.kwT && G.isNum(live.kw)) {
             const h = Math.min(now - live.kwT, 3 * Math.max(BG_POWER_S, POWER_S) * 1000) / 3600000;
             const moving = G.isNum(L.speed) && L.speed > 1;
+            const stepKwh = kw * h;
+            let climateSample;
+            const climateNow = () => {
+                if (!climateSample) {
+                    const d = data(), c = comfortKw(d), cp = climatePower(d, now);
+                    const fallback = cp.how === 'estimated' && !(cp.kw > 0) && sh.climateKw;
+                    const kw = fallback ? sh.climateKw() : cp.kw;
+                    climateSample = {
+                        kw: G.isNum(kw) ? Math.max(0, kw) : 0,
+                        auxKw: d.climate === false ? 0
+                            : G.isNum(kw) ? Math.max(0, kw - (fallback ? 0 : c.seats + c.wheel)) : 0,
+                        known: d.climate === false || cp.how !== 'estimated',
+                    };
+                }
+                return climateSample;
+            };
             if (kw > 0) {
-                trip.out += kw * h;
+                trip.out += stepKwh;
                 // the part of it the climate took (compressor, heater, blower, seats, pumps): never more than the battery gave
                 // (estimated from what the car reports, or that is nothing: eDrive's typical climate draw)
-                const cp = climatePower(data(), now);
-                const cl = cp.how === 'estimated' && !(cp.kw > 0) && sh.climateKw ? sh.climateKw() : cp.kw;
-                if (G.isNum(cl) && cl > 0) trip.climate += Math.min(cl, kw) * h;
+                trip.climate += Math.min(climateNow().kw, kw) * h;
             }
-            else if (moving) trip.regen -= kw * h;
-            else trip.charged -= kw * h;
+            else if (moving) trip.regen -= stepKwh;
+            else trip.charged -= stepKwh;
             if (!engineOn() && G.isNum(L.speed) && !(kw < 0 && !moving)) {     // not while plugged in
                 const km = moving ? L.speed * h : 0, u = st.use || (st.use = { km: 0, kwh: 0 });
-                u.km += km; u.kwh += kw * h;
+                u.km += km; u.kwh += stepKwh;
                 if (u.km > USE_KM) { u.kwh *= USE_KM / u.km; u.km = USE_KM; }
                 if (now - savedAt > USE_SAVE_MS) save();
-                useNow.push([now, km, kw * h]);
+                useNow.push([now, km, stepKwh]);
                 while (useNow.length && now - useNow[0][0] > NOW_S * 1000) useNow.shift();
+                if (!flushLearnBatch && h > 0) {
+                    const b = st.learnBatch, comfort = comfortKw(data()), comfortPower = comfort.seats + comfort.wheel;
+                    const climate = climateNow();
+                    if (b.h === 0) b.climateState = L.climate;
+                    else if (b.climateState !== L.climate) b.mixedClimate = true;
+                    if (!climate.known) b.climateKnown = false;
+                    b.km += km;
+                    b.totalKwh += stepKwh;
+                    b.climateKwh += climate.auxKw * h;
+                    b.comfortKwh += comfortPower * h;
+                    b.h += h;
+                    b.comfortKw = b.comfortKwh / b.h;
+                    if (moving) {
+                        const band = speedBandOf(L.speed);
+                        const s = b.speeds[band] || (b.speeds[band] = { km: 0, totalKwh: 0, climateKwh: 0, h: 0,
+                            climateKnown: true, comfortKwh: 0 });
+                        s.km += km;
+                        s.totalKwh += stepKwh;
+                        s.climateKwh += climate.auxKw * h;
+                        s.h += h;
+                        s.comfortKwh += comfortPower * h;
+                        if (!climate.known) s.climateKnown = false;
+                    }
+                }
+            } else if (engineOn() && st.learnBatch.h > 0) {
+                if (st.learnBatch.km >= 0.05) flushLearnBatch = true;
+                else st.learnBatch = emptyLearnBatch();
             }
         }
         trip.peakOut = Math.max(trip.peakOut, kw);
         if (G.isNum(L.speed) && L.speed > 1) trip.peakIn = Math.max(trip.peakIn, -kw);
+        fast.ac(L.acKw); fast.reading(kw, now, taken);
         live.kw = kw; live.kwT = now;
         push(trace, TRACE_S, kw);
         learnBaseline(kw, now);
+        if (sh.onPower) sh.onPower();
     }
     // how fast power is really read while shown (logged every 30 s): reads, time per read, time queued
     const perf = { n: 0, ms: 0, wait: 0, maxWait: 0, t: Date.now() };
@@ -218,21 +341,40 @@ module.exports = function live(ctx, sh) {
         if (perf.n && shown()) {
             log.info('power reads: ' + (perf.n / ((now - perf.t) / 1000)).toFixed(1) + '/s, ' + Math.round(perf.ms / perf.n) + ' ms each, queued '
                 + Math.round(perf.wait / perf.n) + ' ms avg / ' + perf.maxWait + ' ms max, poll ' + POWER_S + ' s');
+            const f = fast.fit;
+            log.info('fast power: ' + (f.n ? 'full needle ' + f.a.toFixed(2) + ' kW/unit, regen ' + f.b.toFixed(2) + ', rest ' + f.c.toFixed(1)
+                + ' kW, off by ' + (f.err === null ? '--' : f.err.toFixed(1)) + ' kW, ' + f.n + ' readings' : 'no needle yet'));
         }
         Object.assign(perf, { n: 0, ms: 0, wait: 0, maxWait: 0, t: now });
     }
     async function readPower() {
         // a car without the current identifier: only every 30 s. One that has answered keeps being asked
-        if (!diag.available || !inUse() || (!iOk && iFail >= 3 && Date.now() - iTry < 30000)) return;
+        // (no high-voltage battery: nothing to ask; the tries cost the 12 V reads seconds every 30 s)
+        if (sh.kind && sh.kind() !== 'phev' && sh.kind() !== 'bev') return;
+        // also while another app asks for the power (Cluster functions' kW) and the car is not locked and left: parked or
+        // stopped at lights the car is not "in use", and its kW went blank after 5 s
+        if (!diag.available || !(inUse() || (!L.left && !!wanted().power)) || (!iOk && iFail >= 3 && Date.now() - iTry < 30000)) return;
         const queued = Date.now();
         await exclusive(async () => {
             const w = Date.now() - queued;
             perf.wait += w; perf.maxWait = Math.max(perf.maxWait, w);
             try {
-                // the pack voltage moves little: every 5 s is enough, so the current gets nearly every read
-                if (!G.isNum(live.v) || Date.now() - live.vT > 5000) {
-                    const r = await readGroup('hvV', cfg.fast.hvV);
-                    if (r) { live.v = r[fieldsOf(cfg.fast.hvV[pick.hvV])[0]]; live.vT = Date.now(); }
+                // the pack voltage moves little: every 5 s is enough, so the current gets nearly every read. One candidate
+                // per read, from the one that answered last: each that doesn't answer waits out its timeout, and all five
+                // in one read held the link ~4 s. Three rounds without an answer: asked again every 30 s only (the car's
+                // voltage signal or the estimate meanwhile), and remembered for the next start (st.noV)
+                const vl = cfg.fast.hvV || [];
+                if (vl.length && (!G.isNum(live.v) || Date.now() - live.vT > 5000) && (vMiss < 3 || Date.now() - vTry > 30000)) {
+                    vTry = Date.now();
+                    const i = vAt % vl.length, rv = await readFields(vl[i]);
+                    if (rv) {
+                        pick.hvV = vAt = i; live.v = rv[fieldsOf(vl[i])[0]]; live.vT = Date.now(); vMiss = 0;
+                        if (st.noV) { st.noV = false; save(); }
+                    } else {
+                        vAt = (i + 1) % vl.length;
+                        // back at the one that answered last (or the first): a whole round without an answer
+                        if (vAt === (pick.hvV || 0) % vl.length && ++vMiss >= 3 && !st.noV) { st.noV = true; save(); }
+                    }
                 }
                 iTry = Date.now();
                 const r = await readGroup('hvI', cfg.fast.hvI);
@@ -248,8 +390,13 @@ module.exports = function live(ctx, sh) {
                 iFail = 0; iOk = true;
                 const a = r[fieldsOf(cfg.fast.hvI[pick.hvI])[0]], now = Date.now();
                 live.a = a;
-                const volts = live.vT && now - live.vT < 60000 ? live.v : L.lscVT && now - L.lscVT < 60000 ? L.lscV : null;
-                if (G.isNum(volts) && G.isNum(a)) onPower(volts * a / 1000 * (cfg.powerSign < 0 ? -1 : 1), now);
+                const volts = live.vT && now - live.vT < 60000 ? live.v : L.lscVT && now - L.lscVT < 60000 ? L.lscV : estV();
+                // the battery measured it while its request was out: the middle of the read, not its end (a read takes
+                // half a second and more)
+                if (!G.isNum(volts) || !G.isNum(a)) return;
+                const kw = volts * a / 1000 * (cfg.powerSign < 0 ? -1 : 1);
+                if (!kwPlausible(kw, limitsNow(now), volts, 250)) { if (Date.now() - pLogT > 30000) { pLogT = Date.now(); log.warn('power (' + cfg.fast.hvI[pick.hvI].did + ') ' + Math.round(kw) + ' kW past the battery limits: left out'); } return; }
+                onPower(kw, now, (iTry + now) / 2);
             } catch (e) { log.warn('power: ' + e); }
         }, true, 'power');
     }
@@ -259,7 +406,7 @@ module.exports = function live(ctx, sh) {
     let powerTimer = null;
     function schedulePower() {
         clearTimeout(powerTimer);
-        const s = shown() ? POWER_S : Math.max(BG_POWER_S, POWER_S);
+        const s = shown() || wanted().power ? POWER_S : Math.max(BG_POWER_S, POWER_S);
         // 0.1 s: as fast as the battery unit answers (one read waits for the last)
         powerTimer = setTimeout(() => readPower().then(schedulePower, schedulePower), Math.max(60, s * 1000 - (s <= 0.1 ? 1000 : 0)));
     }
@@ -274,12 +421,15 @@ module.exports = function live(ctx, sh) {
     let pageDrawT = 0;
     const pageShown = () => Date.now() - pageDrawT < SHOWN_MS;
     async function readSlow() {
-        if (!diag.available || !shown()) return;
+        // only the charge, for another app: while the car is in use, as every read (parked and left, the car sleeps)
+        const asked = !shown() && inUse() && !!wanted().soc;
+        if (!diag.available || !(shown() || asked)) return;
         for (const name of SLOW) {
+            if (asked && name !== 'soc') continue;
             if (!(cfg.slow[name] || []).length || Date.now() < (slowSkipUntil[name] || 0)) continue;
             if (!pageShown() && name !== 'soc' && name !== 'limits') continue;
-            // each try is its own turn on the link, so a power read can go between them
-            const one = () => exclusive(() => readGroup(name, cfg.slow[name]).catch((e) => { log.warn(name + ': ' + e); return null; }), false, name);
+            // each candidate is its own turn on the link, so a power read can go between them
+            const one = () => readTurns(name, cfg.slow[name]);
             let r = await one();
             // busy or no reply (the battery unit is asked something ~10 times a second): once more
             if (!r) { await new Promise((res) => setTimeout(res, 150)); r = await one(); }
@@ -296,7 +446,11 @@ module.exports = function live(ctx, sh) {
             }
             slowMiss[name] = 0;
             const f = fieldsOf(cfg.slow[name][pick[name]]);
-            live[name] = f.length === 1 ? r[f[0]] : r;
+            if (name === 'soc') {
+                // the charge, and on a fully electric car (E5CE) the lowest and highest cell's charge after it
+                live.soc = r[f[0]];
+                live.cellSoc = G.isNum(r.cellMin) && G.isNum(r.cellMax) ? { min: r.cellMin, max: r.cellMax } : null;
+            } else live[name] = f.length === 1 ? r[f[0]] : r;
             live.slowT[name] = Date.now();
         }
         if (pageShown()) await readProbes();
@@ -361,7 +515,8 @@ module.exports = function live(ctx, sh) {
      * found by scanning with something off, then on (heater, A/C). Battery replies holding a 2-byte value
      * that reads as a cell voltage (3.0-4.3 V at 1 mV) or a pack voltage (200-460 V at 0.01 V) are flagged. */
     const SCAN_UNITS = {
-        7: { name: 'battery unit (SME)', ranges: [[0xDD00, 0xDDFF], [0xDF00, 0xDFFF], [0xD600, 0xD6FF], [0x6300, 0x63FF]] },
+        // (E500-E5FF: where fifth-generation eDrive battery units, e.g. the iX3's, keep charge, energy, voltage and current)
+        7: { name: 'battery unit (SME)', ranges: [[0xDD00, 0xDDFF], [0xDF00, 0xDFFF], [0xD600, 0xD6FF], [0x6300, 0x63FF], [0xE500, 0xE5FF]] },
         120: { name: 'climate unit (IHKA)', ranges: [[0xD000, 0xDFFF], [0x4000, 0x41FF]] },
     };
     const scanUnit = () => (SCAN_UNITS[+settings.get('scanUnit')] ? +settings.get('scanUnit') : 7);
@@ -551,16 +706,29 @@ module.exports = function live(ctx, sh) {
         const slowOk = (k) => live.slowT[k] && now - live.slowT[k] < SLOW_KEEP;
         const staleAfter = Math.max(30, settings.get('slowPoll') * 4) * 1000;
         const stale = {}; SLOW.forEach((k) => { stale[k] = !!live.slowT[k] && now - live.slowT[k] > staleAfter ? now - live.slowT[k] : 0; });
+        const read = live.kwT && now - live.kwT < KW_KEEP ? live.kw : null;
+        const vRead = fresh(live.vT, 60) ? live.v : fresh(L.lscVT, 60) ? L.lscV : null, vEst = vRead === null ? estV() : null;
+        const fk0 = fastOn() ? fast.now(now) : null;
+        const fk = G.isNum(fk0) && kwPlausible(fk0, limitsNow(now), vRead !== null ? vRead : vEst, null) ? fk0 : null;
         return {
-            demo: false, kw: live.kwT && now - live.kwT < KW_KEEP ? live.kw : null, kwAge: live.kwT ? now - live.kwT : null, stale,
-            v: fresh(live.vT, 60) ? live.v : fresh(L.lscVT, 60) ? L.lscV : null, a: fresh(live.kwT, 10) ? live.a : null,
-            speed: L.speed, engine: engineOn(), soc: slowOk('soc') ? live.soc : null,
+            demo: false, kw: G.isNum(fk) ? fk : read, kwAge: G.isNum(fk) ? 0 : live.kwT ? now - live.kwT : null, kwRead: read, kwFast: G.isNum(fk), stale,
+            v: vRead !== null ? vRead : vEst, vEst: vEst !== null, a: fresh(live.kwT, 10) ? live.a : null,
+            speed: L.speed, engine: engineOn(), soc: slowOk('soc') ? live.soc : null, cellSoc: slowOk('soc') ? live.cellSoc : null,
             cellV: slowOk('cellV') ? live.cellV : null, cellT: slowOk('cellT') ? live.cellT : null, carT: L.batt,
             coolant: slowOk('coolant') ? live.coolant : null, limits: slowOk('limits') ? live.limits : null,
             ambient: L.ambient, climate: L.climate, blower: L.blower, blowerTop: L.blowerTop,
             acKw: L.acKw, seats: L.seats, wheel: L.wheel,
         };
     }
+    /** Whether a kW fits what the battery can give or take: its current limits x the pack voltage (a fifth more, and
+     *  5 kW), else `cap`, else half again the most this drive's readings saw (at least 60 kW). A needle held after the
+     *  readings stopped, or a misread current, could otherwise show a regen the car never made. */
+    function kwPlausible(kw, lim, v, cap) {
+        const by = (a, peak) => lim && G.isNum(lim[a]) && G.isNum(v) ? lim[a] * v / 1000 * 1.2 + 5
+            : G.isNum(cap) ? cap : Math.max(60, peak * 1.5);
+        return kw <= by('dischargeA', trip.peakOut) && -kw <= by('chargeA', trip.peakIn);
+    }
+    const limitsNow = (now) => live.slowT.limits && now - live.slowT.limits < SLOW_KEEP ? live.limits : null;
     /** Cell temperatures: the battery unit's (cell core), else the car's own. */
     const cellTemps = (d) => (d.cellT && G.isNum(d.cellT.avg) ? Object.assign({ src: 'cell core (battery unit)' }, d.cellT)
         : d.carT && G.isNum(d.carT.avg) ? Object.assign({ src: 'the car\'s battery temperature' }, d.carT) : null);
@@ -578,14 +746,14 @@ module.exports = function live(ctx, sh) {
 
     /** Power for display: { text, col, what }; held 0.25 s so it doesn't flicker at 60 fps. */
     function power(d, t) {
-        if (!d.demo && !inUse()) return { kw: null, text: '--', col: t.dim, what: 'PAUSED - PARKED, CAR CAN SLEEP' };
+        if (!d.demo && !inUse()) return { kw: null, text: '--', col: t.dim, what: 'Paused - parked, car can sleep' };
         if (!G.isNum(d.kw)) {
-            const why = d.demo ? 'DEMO' : !diag.available ? 'NO DIAGNOSTIC LINK' : iFail >= 3 ? (settings.get('diagPage') ? 'NO REPLY - SEE DIAGNOSTICS' : 'NO REPLY') : 'READING';
+            const why = d.demo ? 'Demo' : !diag.available ? 'No diagnostic link' : iFail >= 3 ? (settings.get('diagPage') ? 'No reply - see diagnostics' : 'No reply') : 'Reading';
             return { kw: null, text: '--', col: t.dim, what: why };
         }
         const v = G.hold('live.kw', d.kw, 150), a = Math.abs(v);
         const moving = G.isNum(d.speed) && d.speed > 1;
-        const what = v > IDLE_KW ? (moving ? 'DRIVING' : 'DRAWING') : v < -IDLE_KW ? (moving ? 'REGEN' : 'CHARGING') : 'IDLE';
+        const what = v > IDLE_KW ? (moving ? 'Driving' : 'Drawing') : v < -IDLE_KW ? (moving ? 'Regen' : 'Charging') : 'Idle';
         // older than a couple of reads: the last value, dimmed, until a new one arrives
         const old = !d.demo && G.isNum(d.kwAge) && d.kwAge > 1500;
         return { kw: v, text: (v < -IDLE_KW ? '-' : '') + G.fmt(a, a < 10 ? 1 : 0), col: old ? t.dim : v < -IDLE_KW ? GO : a >= 60 ? t.warn : t.text, what, old };
@@ -607,7 +775,7 @@ module.exports = function live(ctx, sh) {
             head: !!head, label: head && head.label, unit: 'kW', text: head && head.pw.text, valueColor: head && head.pw.col,
             value: kw, min: -inMax, max: outMax, origin: 0, ramp: 'hot', negColor: GO, smooth: 22, ticks,
             labels: [
-                { value: -inMax, text: (inLim ? 'REGEN MAX ' : '') + '-' + lbl(inMax), color: inLim ? GO : null, align: 'left' },
+                { value: -inMax, text: (inLim ? 'Regen max ' : '') + '-' + lbl(inMax), color: inLim ? GO : null, align: 'left' },
                 { value: 0, text: '0' },
                 { value: outMax, text: lbl(outMax), align: 'right' },
             ],
@@ -657,10 +825,10 @@ module.exports = function live(ctx, sh) {
         const ky = y + (big ? 152 : 118);
         const vw = cv.text(pw.text, x + 24, ky, big ? 120 : 84, pw.col, { font: 'num' });
         cv.text('kW', x + 34 + vw, ky, big ? 38 : 30, t.dim, { font: 'bold' });
-        const pcol = pw.what === 'REGEN' || pw.what === 'CHARGING' ? GO : pw.kw === null ? t.dim : t.text;
-        cv.text(pw.what, r, y + 72, 26, pcol, { font: 'bold', spacing: 2, align: 'right' });
-        cv.text(G.isNum(d.v) ? G.fmt(d.v, 0) + ' V' + (G.isNum(d.a) ? '  ·  ' + G.fmt(-d.a * (cfg.powerSign < 0 ? 1 : -1), 0) + ' A' : '') : 'pack --', r, y + 106, 22, t.dim, { align: 'right' });
-        if (d.engine) cv.text('ENGINE RUNNING', r, y + 138, 20, t.warn, { font: 'bold', spacing: 1.5, align: 'right' });
+        const pcol = pw.what === 'Regen' || pw.what === 'Charging' ? GO : pw.kw === null ? t.dim : t.text;
+        cv.text(pw.what, r, y + 72, 26, pcol, { font: 'bold', spacing: 0.3, align: 'right' });
+        cv.text(G.isNum(d.v) ? (d.vEst ? '~' : '') + G.fmt(d.v, 0) + ' V' + (G.isNum(d.a) ? '  ·  ' + G.fmt(-d.a * (cfg.powerSign < 0 ? 1 : -1), 0) + ' A' : '') : 'pack --', r, y + 106, 22, t.dim, { align: 'right' });
+        if (d.engine) cv.text('Engine running', r, y + 138, 20, t.warn, { font: 'bold', spacing: 0.3, align: 'right' });
         const by = ky + 30;
         powerBar(cv, t, x + 24, by, w - 48, pw.kw, lim);
         // (with room: its time labels end G.MARGIN over the panel's bottom, as the other panels' last lines)
@@ -675,28 +843,37 @@ module.exports = function live(ctx, sh) {
     /** Battery: its power now (left; Battery health under it is eDrive's, main.js: 24, 360, 560, 152) and every cell. */
     function renderBattery(cv, t, d) {
 
-        // ---- every cell's voltage: the lowest and highest marked, scaled to the spread; the cells' temperature
+        // ---- every cell's voltage: the lowest and highest marked, scaled to the spread; the cells' temperature. A battery
+        // unit without a voltage per cell: the lowest and highest cell's voltage and / or charge (a fully electric car's
+        // E5CE), with their spread
         const x = 608, w = 968, r = x + w - 24;
-        const cvv = d.cellV, cells = cvv && cvv.cells;
+        const cvv = d.cellV, cells = cvv && cvv.cells, cs = d.cellSoc;
         const ex = G.panel(cv, t, x, 44, w, 468, 'Cells' + (cells ? '  (' + cells.length + ')' : '')).h - 468;   // (room below the page: taller bars)
-        const spread = cvv && G.isNum(cvv.min) && G.isNum(cvv.max) ? (cvv.max - cvv.min) * 1000 : null;
+        const hasV = !!cvv && G.isNum(cvv.min) && G.isNum(cvv.max);
+        const spread = hasV ? (cvv.max - cvv.min) * 1000 : null;
         const scol = !G.isNum(spread) ? t.dim : spread > 100 ? t.crit : spread > 50 ? t.warn : GO;
         const head = (hx, label, v, c, sub) => {
-            cv.text(label, hx, 112, 18, t.dim, { font: 'bold', spacing: 1.2 });
+            cv.text(label, hx, 112, 18, t.dim, { font: 'bold', spacing: 0.3 });
             cv.text(v, hx, 148, 32, c, { font: 'bold' });
             if (sub) cv.text(sub, hx, 172, 16, t.dim);
         };
-        head(x + 24, 'LOWEST', cvv && G.isNum(cvv.min) ? G.fmt(cvv.min, 3) + ' V' : '--', t.warn, cvv && cvv.minAt ? 'cell ' + cvv.minAt : '');
-        head(x + 234, 'HIGHEST', cvv && G.isNum(cvv.max) ? G.fmt(cvv.max, 3) + ' V' : '--', t.accent2 || t.text, cvv && cvv.maxAt ? 'cell ' + cvv.maxAt : '');
-        head(x + 444, 'SPREAD', G.isNum(spread) ? G.fmt(spread, 0) + ' mV' : '--', scol,
-            G.isNum(spread) ? (spread > 100 ? 'out of balance' : spread > 50 ? 'high (normal under load)' : 'well balanced') : '');
+        if (hasV || !cs) {
+            head(x + 24, 'Lowest', hasV ? G.fmt(cvv.min, 3) + ' V' : '--', t.warn, cvv && cvv.minAt ? translate('cell') + ' ' + cvv.minAt : '');
+            head(x + 234, 'Highest', hasV ? G.fmt(cvv.max, 3) + ' V' : '--', t.accent2 || t.text, cvv && cvv.maxAt ? translate('cell') + ' ' + cvv.maxAt : '');
+            head(x + 444, 'Spread', G.isNum(spread) ? G.fmt(spread, 0) + ' mV' : '--', scol,
+                G.isNum(spread) ? (spread > 100 ? 'out of balance' : spread > 50 ? 'high (normal under load)' : 'well balanced') : '');
+        } else {
+            head(x + 24, 'Lowest', G.fmt(cs.min, 2) + ' %', t.warn, 'cell charge');
+            head(x + 234, 'Highest', G.fmt(cs.max, 2) + ' %', t.accent2 || t.text, 'cell charge');
+            head(x + 444, 'Spread', G.fmt(cs.max - cs.min, 2) + ' %', t.text, 'lowest to highest cell');
+        }
         const ct = cellTemps(d);
-        head(x + 654, 'TEMPERATURE', ct ? fmtT(ct.avg) : '--', ct ? tempColor(t, ct.avg) : t.dim,
+        head(x + 654, 'Temperature', ct ? fmtT(ct.avg) : '--', ct ? tempColor(t, ct.avg) : t.dim,
             ct && G.isNum(ct.min) && G.isNum(ct.max) ? G.fmt(T(ct.min), 0) + ' - ' + G.fmt(T(ct.max), 0) + ' ' + tU() : '');
-        cv.text('CHARGE', r, 112, 18, t.dim, { font: 'bold', spacing: 1.2, align: 'right' });
+        cv.text('Charge', r, 112, 18, t.dim, { font: 'bold', spacing: 0.3, align: 'right' });
         const pc = cv.text('%', r, 148, 20, t.dim, { font: 'bold', align: 'right' });
         cv.text(G.isNum(d.soc) ? G.fmt(d.soc, 1) : '--', r - pc - 6, 148, 32, d.stale && d.stale.soc ? t.dim : t.text, { font: 'bold', align: 'right' });
-        if (G.isNum(d.soc)) cv.text('~' + G.fmt(d.soc / 100 * settings.get('designKwh'), 1) + ' kWh', r, 172, 16, t.dim, { align: 'right' });
+        if (G.isNum(d.soc)) cv.text('~' + G.fmt(d.soc / 100 * (sh.fullKwh ? sh.fullKwh() : settings.get('designKwh')), 1) + ' kWh', r, 172, 16, t.dim, { align: 'right' });
         if (cells) {
             // bars: from a floor below the lowest cell, so the differences show
             const x0 = x + 80, bw0 = r - x0, btop = 210, base = 420 + G.toMargin(ex, 70), n = cells.length, bw = bw0 / n;
@@ -714,6 +891,21 @@ module.exports = function live(ctx, sh) {
             });
             for (let i = 0; i < n; i += 12) cv.text(String(i + 1), x0 + i * bw + bw / 2, base + 22, 14, t.dim, { align: 'center' });
             cv.text(String(n), x0 + (n - 1) * bw + bw / 2, base + 22, 14, t.dim, { align: 'center' });
+        } else if (hasV || cs) {
+            // no voltage per cell: the spread between the lowest and highest cell, as kit bars (as Holds and Full)
+            const rows = [];
+            if (hasV) {
+                rows.push({ label: 'Cell voltage spread', value: spread, text: G.fmt(spread, 0), unit: 'mV', max: 100, step: 25,
+                    color: GO, zones: [{ from: 50, to: 100, color: 'warn' }, { from: 100, to: 1e9, color: 'crit' }] });
+            }
+            if (cs) {
+                rows.push({ label: 'Cell charge spread', value: cs.max - cs.min, text: G.fmt(cs.max - cs.min, 2), unit: '%', max: 5, step: 1,
+                    color: G.mix(t.text, t.bg, 0.25) });
+            }
+            // (room below the page: the rows spread down)
+            const two = rows.length > 1, gap = 130 + Math.round(ex / 3), y0 = (two ? 214 : 262) + Math.round(ex / (two ? 6 : 2));
+            rows.forEach((g, i) => G.bar(cv, t, x + 24, y0 + i * gap, w - 48, 92, g));
+            if (!hasV) cv.text('Cell voltages: ' + (settings.get('diagPage') ? 'no reading - see Diagnostics' : 'no reading'), x + 24, G.BOTTOM - G.MARGIN + ex, 18, t.dim);
         } else cv.text(settings.get('diagPage') ? 'no reading - see Diagnostics' : 'no reading yet', x + w / 2, 300 + Math.round(ex / 2), 24, t.dim, { align: 'center' });
     }
 
@@ -727,20 +919,20 @@ module.exports = function live(ctx, sh) {
         // room below the page (ex): the parts spread down, the foot at the bottom
         const tp = tripNow(d), r = x + w - 24, e1 = Math.round(ex / 3), e2 = Math.round(ex * 2 / 3);
         const row = (y, label, v, c) => {
-            cv.text(label, x + 24, y, 20, t.dim, { font: 'bold', spacing: 1.5 });
+            cv.text(label, x + 24, y, 20, t.dim, { font: 'bold', spacing: 0.3 });
             const kw = cv.text('kWh', r, y + 44, 22, t.dim, { align: 'right' });
             cv.text(G.fmt(v, v >= 10 ? 1 : 2), r - kw - 8, y + 44, 48, c, { font: 'num', align: 'right' });
         };
         // used - regen = total, side by side (kWh)
-        const cols = [[x + 24, 'USED', tp.out, t.text, 'left'], [x + w / 2, 'REGEN', tp.regen, GO, 'center'],
-            [r, 'TOTAL', tp.out - tp.regen, t.text, 'right']];
+        const cols = [[x + 24, 'Used', tp.out, t.text, 'left'], [x + w / 2, 'Regen', tp.regen, GO, 'center'],
+            [r, 'Total', tp.out - tp.regen, t.text, 'right']];
         cols.forEach(([cx, label, v, c, align]) => {
-            cv.text(label, cx, y0 + 84, 20, t.dim, { font: 'bold', spacing: 1.5, align });
+            cv.text(label, cx, y0 + 84, 20, t.dim, { font: 'bold', spacing: 0.3, align });
             cv.text(G.fmt(v, v >= 10 ? 1 : 2), cx, y0 + 136, 44, c, { font: 'num', align });
             cv.text('kWh', cx, y0 + 166, 18, t.dim, { align });
         });
         if (inBattery) {
-            cv.text('IN BATTERY', x + 24, y0 + 222 + e1, 20, t.dim, { font: 'bold', spacing: 1.5 });
+            cv.text('In battery', x + 24, y0 + 222 + e1, 20, t.dim, { font: 'bold', spacing: 0.3 });
             const kw2 = cv.text('kWh', r, y0 + 278 + e1, 22, t.dim, { align: 'right' });
             const tw = cv.text(' / ' + inBattery[1], r - kw2 - 8, y0 + 278 + e1, 30, t.dim, { font: 'bold', align: 'right' });
             cv.text(inBattery[0], r - kw2 - 8 - tw, y0 + 278 + e1, 48, t.text, { font: 'num', align: 'right' });
@@ -748,24 +940,24 @@ module.exports = function live(ctx, sh) {
         const clim = Math.min(tp.climate || 0, tp.out), drive = Math.max(0, tp.out - clim);
         const cp2 = tp.out > 0.005 ? clim / tp.out : 0, dp = tp.out > 0.005 ? 1 - cp2 : 0;
         const pct = (f) => (tp.out > 0.005 ? Math.round(f * 100) + ' %' : '--'), yb = y0 + 340 + e2, sw = w - 48;
-        cv.text('DRIVING ' + pct(dp), x + 24, yb, 18, t.text, { font: 'bold', spacing: 1 });
-        cv.text('CLIMATE ' + pct(cp2), r, yb, 18, t.warn, { font: 'bold', spacing: 1, align: 'right' });
+        cv.text('Driving ' + pct(dp), x + 24, yb, 18, t.text, { font: 'bold', spacing: 0.3 });
+        cv.text('Climate ' + pct(cp2), r, yb, 18, t.warn, { font: 'bold', spacing: 0.3, align: 'right' });
         // the split as a kit bar (G.bar, as Full and Holds): driving from the left, the climate's share the
         // rest of the track
         const has = tp.out > 0.005;
         G.bar(cv, t, x + 24, yb + 12, sw, 26, {
             head: false, value: has ? dp * 100 : null, max: 100, color: G.mix(t.text, t.bg, 0.25), track: has && cp2 > 0.005 ? 'warn' : null, ticks: [], smooth: false,
         });
-        (foot || []).forEach(([txt, col], i) => cv.text(txt, x + 24, y0 + 412 + ex + i * 30, 20, col || t.dim, { font: 'bold', spacing: 1 }));
+        (foot || []).forEach(([txt, col], i) => cv.text(txt, x + 24, y0 + 412 + ex + i * 30, 20, col || t.dim, { font: 'bold', spacing: 0.3 }));
     }
 
     function renderUnit(cv, t, d) {
         G.panel(cv, t, 24, 44, 1552, 468, 'Battery unit (UDS)');
         const link = diag.p ? (diag.available ? 'link up' : 'link down') : 'no link (' + (diag.error || 'not started') + ')';
         const rr = readRate();
-        cv.text('UDS 22  ·  ' + link + '  ·  power read ' + (rr ? G.fmt(rr.hz, 1) + 'x/s, ' + G.fmt(rr.ms, 0) + ' ms each' : 'n/a') + (pMiss ? '  ·  power missed ' + pMiss : '') + (Object.keys(slowFail).length ? '  ·  missed ' + Object.keys(slowFail).map((k) => k + ' ' + slowFail[k]).join(' ') : '') + '  ·  power sign ' + cfg.powerSign + '  ·  baseline ' + G.fmt(baseline(), 2) + ' kW (' + (st.baseN || 0) + ' samples)', 48, 112, 22, t.text, { font: 'label' });
+        cv.text('UDS 22  ·  ' + link + '  ·  power read ' + (rr ? G.fmt(rr.hz, 1) + 'x/s, ' + G.fmt(rr.ms, 0) + ' ms each' : translate('n/a')) + (pMiss ? '  ·  power missed ' + pMiss : '') + (Object.keys(slowFail).length ? '  ·  missed ' + Object.keys(slowFail).map((k) => k + ' ' + slowFail[k]).join(' ') : '') + '  ·  power sign ' + cfg.powerSign + '  ·  baseline ' + G.fmt(baseline(), 2) + ' kW (' + (st.baseN || 0) + ' samples)', 48, 112, 22, t.text, { font: 'label' });
         const cols = [48, 200, 290, 380, 900, 1290];
-        ['VALUE', 'ECU', 'DID', 'REPLY', 'DECODED', 'STATUS'].forEach((h, i) => cv.text(h, cols[i], 156, 20, t.dim, { font: 'bold', spacing: 1 }));
+        ['Value', 'ECU', 'DID', 'Reply', 'Decoded', 'Status'].forEach((h, i) => cv.text(h, cols[i], 156, 20, t.dim, { font: 'bold', spacing: 0.3 }));
         cv.fillRect(48, 168, 1504, 1, t.tick);
         const nRows = Object.keys(Object.assign({}, cfg.fast, cfg.slow)).reduce((a, k) => a + ((cfg.fast[k] || cfg.slow[k]) || []).length, 0);
         const rowH = Math.min(36, Math.floor(270 / Math.max(1, nRows))), fz = rowH >= 30 ? 20 : 16;
@@ -779,7 +971,7 @@ module.exports = function live(ctx, sh) {
             cv.text(c.did, cols[2], y, fz, t.text, { font: 'label' });
             const b = r ? r.bytes || '-' : '-';
             cv.text(b.length > 46 ? b.slice(0, 45) + '…' : b, cols[3], y, fz - 2, t.dim, { font: 'label' });
-            const dec = r && r.fields ? Object.keys(r.fields).map((k) => k + ' ' + (G.isNum(r.fields[k]) ? +r.fields[k].toFixed(3) : 'n/a')).join('  ')
+            const dec = r && r.fields ? Object.keys(r.fields).map((k) => k + ' ' + (G.isNum(r.fields[k]) ? +r.fields[k].toFixed(3) : translate('n/a'))).join('  ')
                 : r && G.isNum(r.value) ? String(+r.value.toFixed(3)) : '-';
             cv.text(dec.length > 34 ? dec.slice(0, 33) + '…' : dec, cols[4], y, fz - 2, t.text, { font: 'label' });
             const why = r ? (r.ok ? 'OK' : r.why) : 'not read';
@@ -794,14 +986,14 @@ module.exports = function live(ctx, sh) {
         G.panel(cv, t, 24, 44, 1552, 468, 'Scan: ' + SCAN_UNITS[scan.unit].name + ' 0x' + hex(scan.unit));
         const pct = Math.round(scan.done / scan.total * 100);
         const ago = (ms) => (ms < 90000 ? 'just now' : ms < 5400000 ? Math.round(ms / 60000) + ' min ago' : Math.round(ms / 3600000) + ' h ago');
-        cv.text(scan.running ? 'SCANNING  ' + pct + ' %  (' + scan.done + ' / ' + scan.total + ')  -  stay on this page, car in READY'
-            : scan.known ? scan.hits.length + ' identifiers known for this car  ·  Reset = new baseline'
-            : scan.t ? 'DONE ' + ago(Date.now() - scan.t) + '  ·  ' + scan.hits.length + ' answer' + (scan.noReply >= 25 && !scan.hits.length ? ' (unit not answering)' : '') + '  ·  Reset = new baseline'
+        cv.text(scan.running ? 'Scanning  ' + pct + ' %  (' + scan.done + ' / ' + scan.total + ')  -  stay on this page, car in READY'
+            : scan.known ? scan.hits.length + ' ' + plural(scan.hits.length, 'identifiers known for this car', 'identifiers known for this car') + '  ·  Reset = new baseline'
+            : scan.t ? 'Done ' + ago(Date.now() - scan.t) + '  ·  ' + scan.hits.length + ' answer' + (scan.noReply >= 25 && !scan.hits.length ? ' (unit not answering)' : '') + '  ·  Reset = new baseline'
             : diag.available ? 'starting...' : 'no diagnostic link yet', 1552, 80, 20, scan.running ? t.warn : t.dim, { font: 'bold', align: 'right' });
         const cells = [], packs = [], ch = changes();
         if (scan.unit === 7) scan.hits.forEach((h) => guesses(h.bytes).forEach((g) => (g.kind === 'cell' ? cells : packs).push(h.did + '@' + g.at + ' ' + (g.kind === 'cell' ? g.value.toFixed(3) : g.value.toFixed(1)))));
         const block = (y, label, list) => {
-            cv.text(label + ' (' + list.length + ')', 48, y, 20, t.dim, { font: 'bold', spacing: 1 });
+            cv.text(label + ' (' + list.length + ')', 48, y, 20, t.dim, { font: 'bold', spacing: 0.3 });
             const txt = list.join('   ') || '-';
             for (let i = 0, line = 0; i < txt.length && line < 3; line++) {
                 let j = Math.min(txt.length, i + 150);
@@ -811,14 +1003,14 @@ module.exports = function live(ctx, sh) {
             }
         };
         if (scan.unit === 7) {
-            block(126, 'LOOK LIKE CELL VOLTAGES (V)', cells);
-            block(236, 'LOOK LIKE PACK VOLTAGE (V)', packs);
+            block(126, 'Look like cell voltages (V)', cells);
+            block(236, 'Look like pack voltage (V)', packs);
         } else {
-            block(126, ch ? 'CHANGED SINCE RESET ' + ago(Date.now() - cmpState.t).toUpperCase() + ' (identifier@byte before>now)  ·  live, read ' + cmpState.cycles + 'x' : 'LIVE COMPARISON: starts when the scan is done', ch || []);
+            block(126, ch ? 'Changed since reset ' + ago(Date.now() - cmpState.t) + ' (identifier@byte before>now)  ·  live, read ' + cmpState.cycles + 'x' : 'Live comparison: starts when the scan is done', ch || []);
             cv.text('Climate OFF, press Reset drive totals, then set HI (heater) or LO with A/C: the values that follow it show up here.', 48, 300, 18, t.dim);
         }
         cv.fillRect(48, 330, 1504, 1, t.tick);
-        cv.text('ALL THAT ANSWER (identifier: bytes)', 48, 358, 20, t.dim, { font: 'bold', spacing: 1 });
+        cv.text('All that answer (identifier: bytes)', 48, 358, 20, t.dim, { font: 'bold', spacing: 0.3 });
         const all = scan.hits.map((h) => h.did + ':' + (h.bytes.length || (cmpState.now[h.did] || []).length)).join('  ');
         for (let i = 0, line = 0; i < all.length && line < 4; line++) {
             cv.text(all.slice(i, i + 170), 48, 388 + line * 24, 17, t.text, { font: 'label' });
@@ -829,7 +1021,7 @@ module.exports = function live(ctx, sh) {
 
     /* ---------- home-screen widget ----------
      * Drawn into the layout's image cell (app.json startWidget). Big widget: power, state, bar,
-     * V / A, charge, cell temperature and this drive; small one: power, state, charge and the bar.
+     * range left, charge, cell temperature and this drive; small one: power, state, charge and the bar.
      * The layout draws its own title ("eDrive") above the image, so the image leaves room for it. */
     const wcan = {};
     function widgetBar(cv, t, x, y, w, h, kw, lim) {
@@ -861,7 +1053,8 @@ module.exports = function live(ctx, sh) {
             TextRecordings: [on ? pw.text + ' kW   ' + (G.isNum(d.soc) ? G.fmt(d.soc, 0) + ' %' : '-- %') : '', 'Text'],
             TextCam: [on ? pw.what + (G.isNum(d.v) ? '  ' + G.fmt(d.v, 0) + ' V  ' + amps : '') : '', 'Text'],
             ProgressbarVisible: [on, 'Bool'],
-            Progress: [on && G.isNum(pw.kw) ? Math.round(G.clamp(Math.abs(pw.kw) / max, 0, 1) * 100) : 0, 'Float'],
+            // the layout's progress bar takes a share 0..1 (a percentage showed it full at any value)
+            Progress: [on && G.isNum(pw.kw) ? Math.round(G.clamp(Math.abs(pw.kw) / max, 0, 1) * 100) / 100 : 0, 'Float'],
             TimeElapsed: [on ? 'Cells ' + (ct ? fmtT(ct.avg) : '--') : '', 'Text'],
             TimeRemaining: [on ? 'Drive ' + G.fmt(tp.out - tp.regen, 2) + ' kWh' : '', 'Text'],
         };
@@ -873,41 +1066,53 @@ module.exports = function live(ctx, sh) {
             ctx.widget.set(inst.spawnId, k, cells[k][0], cells[k][1]);
         });
     }
-    /* Big widget picture. The HMI fills the widget with it and crops a fixed share of every edge
-     * (about 5 % on the car, whatever the picture's size), so everything stays inside app.json
-     * startWidget.safe (share of width / height kept clear on each side). The layout's title is
-     * set empty (startWidget.cells), so the picture has the whole widget. */
+    /* Big widget picture. The HMI fills the widget with it, crops a fixed share of every edge (about 5 % on the car,
+     * whatever the picture's size: app.json startWidget.safe, [x, y] or [left, top, right, bottom]) and fades the
+     * picture towards its edges, the top most. The setting widgetFit keeps everything that much further in
+     * (WIDGET_FIT: share of the picture on each side, [left, top, right, bottom]; large = the picture as before 2.10,
+     * which the fade reached on an iX3), and the layout (WIDGET_BOX at large) scales down to the room left. Drawn at
+     * startWidget.scale times the pixels. The layout's title is set empty (startWidget.cells), so the picture has the
+     * whole widget. */
+    const WIDGET_FIT = { large: [0, 0, 0, 0], medium: [0.06, 0.04, 0.06, 0.02], small: [0.11, 0.09, 0.11, 0.05] };
+    const WIDGET_BOX = [314, 168];
+    function widgetBox(w, h, safe, fit) {
+        const sf = safe.length === 4 ? safe : [safe[0], safe[1], safe[0], safe[1]], f = WIDGET_FIT[fit] || WIDGET_FIT.large;
+        return { x0: Math.round(w * (sf[0] + f[0])), y0: Math.round(h * (sf[1] + f[1])),
+            x1: w - Math.round(w * (sf[2] + f[2])), y1: h - Math.round(h * (sf[3] + f[3])) };
+    }
     function renderWidget(inst) {
         if (inst) widgetCells(inst);
         const sw0 = ctx.spec.startWidget || {};
-        const [w, h] = sw0.size || [384, 256], [sx, sy] = sw0.safe || [0.09, 0.1];
-        const key = w + 'x' + h;
-        const cv = (wcan[key] = wcan[key] || new Canvas(w, h)).clear([0, 0, 0, 0]);
+        const [w, h] = sw0.size || [384, 256];
+        const key = w + 'x' + h, scale = sw0.scale || 1;
+        const cv = (wcan[key] = wcan[key] || new ScaledCanvas(w, h, scale)).clear([0, 0, 0, 0]);
         const t = ctx.theme(), d = data(), pw = power(d, t), lim = limitsKw(d);
-        const scol = pw.what === 'REGEN' || pw.what === 'CHARGING' ? GO : pw.kw === null ? t.dim : t.text;
-        const x0 = Math.round(w * sx), x1 = w - x0, y0 = Math.round(h * sy), y1 = h - y0, iw = x1 - x0;
-        // top row: state left, V / A right
-        cv.text(pw.what, x0, y0 + 18, 18, scol, { font: 'bold', spacing: 1.5 });
-        cv.text((G.isNum(d.v) ? G.fmt(d.v, 0) + ' V' : '-- V') + (G.isNum(d.a) ? '   ' + G.fmt(-d.a * (cfg.powerSign < 0 ? 1 : -1), 0) + ' A' : ''),
-            x1, y0 + 18, 16, t.dim, { align: 'right' });
-        if (d.engine || d.demo) cv.text(d.engine ? 'ENGINE ON' : 'DEMO', (x0 + x1) / 2, y0 + 18, 13, t.warn, { font: 'bold', spacing: 1, align: 'center' });
+        const scol = pw.what === 'Regen' || pw.what === 'Charging' ? GO : pw.kw === null ? t.dim : t.text;
+        const b = widgetBox(w, h, sw0.safe || [0.09, 0.1], settings.get('widgetFit')), x0 = b.x0, x1 = b.x1, iw = x1 - x0;
+        // the layout at scale s, centred in the room from top to bottom: Y(y) and F(size) in the layout's own units
+        const s = Math.min(1, iw / WIDGET_BOX[0], (b.y1 - b.y0) / WIDGET_BOX[1]);
+        const top = b.y0 + Math.round((b.y1 - b.y0 - WIDGET_BOX[1] * s) / 2), Y = (v) => top + v * s, F = (v) => v * s;
+        // top row: state left, electric range left right
+        cv.text(pw.what, x0, Y(18), F(18), scol, { font: 'bold', spacing: F(0.3) });
+        cv.text(sh.rangeText ? sh.rangeText(d.soc) : '', x1, Y(18), F(18), t.text, { font: 'bold', align: 'right' });
+        if (d.engine || d.demo) cv.text(d.engine ? 'Engine on' : 'Demo', (x0 + x1) / 2, Y(18), F(13), t.warn, { font: 'bold', spacing: F(0.3), align: 'center' });
         // power and charge
-        const ky = y0 + 92;
-        const vw = cv.text(pw.text, x0, ky, 70, pw.col, { font: 'num' });
-        cv.text('kW', x0 + 8 + vw, ky, 22, t.dim, { font: 'bold' });
-        const pc = cv.text('%', x1, ky, 20, t.dim, { font: 'bold', align: 'right' });
-        cv.text(G.isNum(d.soc) ? G.fmt(d.soc, 0) : '--', x1 - pc - 4, ky, 46, G.isNum(d.soc) ? t.text : t.dim, { font: 'num', align: 'right' });
-        widgetBar(cv, t, x0, ky + 16, iw, 12, pw.kw, lim);
+        const ky = Y(92);
+        const vw = cv.text(pw.text, x0, ky, F(70), pw.col, { font: 'num' });
+        cv.text('kW', x0 + F(8) + vw, ky, F(22), t.dim, { font: 'bold' });
+        const pc = cv.text('%', x1, ky, F(20), t.dim, { font: 'bold', align: 'right' });
+        cv.text(G.isNum(d.soc) ? G.fmt(d.soc, 0) : '--', x1 - pc - F(4), ky, F(46), G.isNum(d.soc) ? t.text : t.dim, { font: 'num', align: 'right' });
+        widgetBar(cv, t, x0, ky + F(16), iw, F(12), pw.kw, lim);
         // bottom row
-        const ct = cellTemps(d), tp = d.demo ? { out: 2.84, regen: 0.61 } : trip, yb = y1 - 26;
+        const ct = cellTemps(d), tp = d.demo ? { out: 2.84, regen: 0.61 } : trip, yb = Y(WIDGET_BOX[1] - 26);
         const colm = (x, label, v, c, align) => {
-            cv.text(label, x, yb, 13, t.dim, { font: 'bold', spacing: 1, align });
-            cv.text(v, x, yb + 24, 21, c, { font: 'bold', align });
+            cv.text(label, x, yb, F(13), t.dim, { font: 'bold', spacing: F(0.3), align });
+            cv.text(v, x, yb + F(24), F(21), c, { font: 'bold', align });
         };
-        colm(x0, 'CELLS', ct ? fmtT(ct.avg) : '--', ct ? tempColor(t, ct.avg) : t.dim);
-        colm((x0 + x1) / 2, 'THIS DRIVE', G.fmt(tp.out - tp.regen, 2) + ' kWh', t.text, 'center');
-        colm(x1, 'REGEN', G.fmt(tp.regen, 2) + ' kWh', GO, 'right');
-        return cv;
+        colm(x0, 'Cells', ct ? fmtT(ct.avg) : '--', ct ? tempColor(t, ct.avg) : t.dim);
+        colm((x0 + x1) / 2, 'This drive', G.fmt(tp.out - tp.regen, 2) + ' kWh', t.text, 'center');
+        colm(x1, 'Regen', G.fmt(tp.regen, 2) + ' kWh', GO, 'right');
+        return cv.canvas;
     }
     if (ctx.widget) {
         ctx.widget.loop(() => settings.get('widgetFps') || 8, renderWidget);
@@ -932,6 +1137,15 @@ module.exports = function live(ctx, sh) {
             const d = data(), pw = power(d, t);
             powerBar(cv, t, x, y, w, pw.kw, limitsKw(d), { label: 'Live battery usage', pw });
         },
+        /** Cluster Info (or its family) asks for the power now. */
+        clusterInfoWants() { return !!wanted().ci; },
+        /** For other apps (SHARED): the last reading, whether the power is the fast one, the kW the battery allows now. */
+        powerShare() {
+            const d = data(), l = limitsKw(d);
+            return { kwRead: d.kwRead, fast: !!d.kwFast, out: l && G.isNum(l.out) ? l.out : null, in: l && G.isNum(l.in) ? l.in : null };
+        },
+        /** The fast power's fit (fastkw.js): { a, b, c, n, err }. */
+        fastFit() { return fast.fit; },
         /** The battery's power now as the pages show it: { kw, text, col, what } (kw null: no reading). */
         powerNow(t) { return power(data(), t); },
         /**
@@ -942,6 +1156,24 @@ module.exports = function live(ctx, sh) {
             if (usingDemo()) return { perKm: 0.168, km: USE_KM, nowPerKm: 0.21, demo: true };
             const u = st.use, nk = useNow.reduce((a, s) => a + s[1], 0), ne = useNow.reduce((a, s) => a + s[2], 0);
             return { perKm: u && u.km >= 1 ? Math.max(0.02, u.kwh / u.km) : null, km: u ? u.km : 0, nowPerKm: nk >= 0.1 ? ne / nk : null };
+        },
+        /** Whether a real HV current reading has been received in this session. */
+        hasPowerReadings() { return live.kwT > 0; },
+        /** Drains a complete distance/time batch for RangeModel, or null until enough data is available. */
+        drainLearnBatch() {
+            const b = st.learnBatch, standing = b.km < 0.05 && b.h >= 5 / 60;
+            if (!(flushLearnBatch || b.km >= 1 || standing)) return null;
+            flushLearnBatch = false;
+            st.learnBatch = emptyLearnBatch();
+            save();
+            return b;
+        },
+        discardLearnBatch() {
+            if (st.learnBatch.h > 0) {
+                flushLearnBatch = false;
+                st.learnBatch = emptyLearnBatch();
+                save();
+            }
         },
         /** Draws page `name`; returns the data it showed. */
         draw(name, cv, t) {

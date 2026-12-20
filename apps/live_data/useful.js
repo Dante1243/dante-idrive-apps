@@ -7,12 +7,32 @@
  * car answers is shown; units that differ are converted (hPa / kPa / MPa -> bar, ml/s -> l/h ...).
  *   { name, c: [candidates], u: unit to show, d: decimals }
  *   { name, minus: [a, b], u, d }  a - b (each converted to u), e.g. boost = charge pressure - ambient
+ * all: 'name prefix' = every entry of this unit whose name starts with it, as one value (the misfires of all
+ * cylinders on one gauge); lambda: true = a lambda value, shown as AFR when Settings says so (units.js).
  * optional: bad: [raw values that mean "no data"] (a candidate with one is skipped, e.g. FFFF while
  * the engine is off), map: { raw: text }, lin: [a, b] (shown as a + b * value). Temperatures below
  * -45 °C count as no data (an unset sensor reads -48 or -273).
+ * count: 'rise' / 'onset' = not the value but what it added up to this drive (trips.js Counts, issue #327): each
+ * increase of a counter (the misfires), each time a flag (knock) is set; from the readings while it is read.
  * Engine unit identifiers: DME8FF_R (B58 / B48 / B38, G series); one that isn't there is skipped.
+ * only: 'twin' = only on an engine with two engine units (the V8s: kit/twin_dme.js), 'single' = only on one with
+ * one. Each unit of a twin-unit engine runs its own bank, and its per-cylinder values (ignition angle,
+ * injector correction) are its own bank's cylinders 1..n, so on the master only bank 1's are listed; the misfire
+ * and rough-running counters are the whole engine's (DME8FF_R lists them up to 12 cylinders; 8 are used here).
+ * BANK2(perBank): the second unit's (0x13) list, its cylinders named perBank + 1 .. (as S63TU_L0's texts have it:
+ * "Zuendwinkel Zylinder 1 (Slave 5)"). Not checked on a car yet: the S63's master answered 4035 (issue #166).
+ * The engine units of B38, B48 and B58 share DME8FF_R, and a B48's answers the cylinder 5 and 6 identifiers too,
+ * so with one engine unit the cylinders past the engine's own count (its list of misfire monitors, main.js) are
+ * left out; while that list isn't known all six are listed.
  */
-const cyl = (name, dids, extra) => dids.map((did, i) => Object.assign({ name: name + ', cylinder ' + (i + 1), c: [did] }, extra));
+/* KQE's quality range of a refuelling (Qualitaetsbereich 1 low, 2 medium, 3 high); 0: no refuelling in that place yet */
+const QUALITY = { 0: '-', 1: 'Low', 2: 'Medium', 3: 'High' };
+/** per-cylinder entries; cyl: the cylinder's number, so an engine with fewer cylinders leaves the others out (main.js) */
+const cyl = (name, dids, extra, first) => dids.map((did, i) => Object.assign({ name: name + ', cylinder ' + ((first || 1) + i), c: [did], cyl: (first || 1) + i }, extra));
+/** a bank's per-cylinder list: cylinders 1..4 always, 5 and 6 only with one engine unit (on a twin they are bank 2's) */
+const bank = (name, dids, extra) => cyl(name, dids.slice(0, 4), extra).concat(cyl(name, dids.slice(4), Object.assign({ only: 'single' }, extra), 5));
+const MIS = ['4B23', '4B24', '4B25', '4B30', '4B31', '4B32', '4B33', '4B34'];
+const IGN = ['4A49', '4A4A', '4A4C', '4A4D', '4A4E', '4A4F'], INJ = ['55B4', '55B5', '55B6', '55B7', '55B8', '55B9'];
 
 const DME = [
     { group: 'Engine', items: [
@@ -59,15 +79,25 @@ const DME = [
         { name: 'Fuel tank, left half', c: ['5949'], u: 'l', d: 1 },
         { name: 'Fuel tank, right half', c: ['594A'], u: 'l', d: 1 },
         { name: 'Fuel tank level', c: ['OBD 2F'], u: '%', d: 0 },
-        { name: 'Time since refuelling', c: ['57E3'], u: 'h', d: 1 },
         { name: 'High pressure fuel (rail)', c: ['58EF', '5658', 'OBD 23'], u: 'bar', d: 0 },
         { name: 'High pressure fuel target', c: ['5837', '56C1'], u: 'bar', d: 0 },
         { name: 'Low pressure fuel', c: ['58F3', '5463'], u: 'bar', d: 2 },
         { name: 'Fuel consumption', c: ['5656', 'OBD 5E'], u: 'l/h', d: 1 },
         { name: 'Fuel mass flow', c: ['4521'], u: 'kg/h', d: 1 },
         { name: 'Ethanol in the fuel', c: ['550D', 'OBD 52'], u: '%', d: 0 },
-        { name: 'Fuel quality (adapted)', c: ['5776'], u: 'RON', lin: [98, -7], d: 1 },
     ] },
+    // the engine unit's fuel quality detection (KQE, 4035, issue #166): refuellings counted by quality range and the
+    // last five with their mileage; also on the S63's master unit (0x12, DME8FF_R; its second unit 0x13 has no list)
+    { group: 'Fuel quality', items: [
+        { name: 'Fuel quality (adapted)', c: ['5776'], u: 'RON', lin: [98, -7], d: 1 },
+        { name: 'Time since refuelling', c: ['57E3'], u: 'h', d: 1 },
+        { name: 'Refuellings, low quality', c: ['4035/0'], d: 0 },
+        { name: 'Refuellings, medium quality', c: ['4035/1'], d: 0 },
+        { name: 'Refuellings, high quality', c: ['4035/2'], d: 0 },
+    ].concat([1, 2, 3, 4, 5].reduce((a, n) => a.concat([
+        { name: 'Refuelling ' + n + ', mileage', c: ['4035/' + (n * 2 + 1)], u: 'km', d: 0 },
+        { name: 'Refuelling ' + n + ', fuel quality', c: ['4035/' + (n * 2 + 2)], d: 0, map: QUALITY },
+    ]), [])) },
     { group: 'Boost and air', items: [
         { name: 'Boost', minus: ['4205', '4201'], u: 'bar', d: 2 },
         { name: 'Charge pressure (absolute)', c: ['4205', '57C1'], u: 'bar', d: 2 },
@@ -83,12 +113,21 @@ const DME = [
     ] },
     { group: 'Ignition and knock', items: [
         { name: 'Ignition angle', c: ['59FA', 'OBD 0E'], u: '°', d: 1 },
-    ].concat(cyl('Ignition angle', ['4A49', '4A4A', '4A4C', '4A4D', '4A4E', '4A4F'], { u: '°', d: 1 }), [
+    ].concat(bank('Ignition angle', IGN, { u: '°', d: 1 }), [
         { name: 'Knock detected', c: ['4A36'], map: { 0: 'no', 1: 'YES' } },
+        { name: 'Knocks this drive', c: ['4A36'], count: 'onset', d: 0 },
         { name: 'Knock control retard (mean)', c: ['554C'], u: '°', d: 1 },
         { name: 'Knock control adaptation', c: ['554A'], u: '°', d: 1 },
-    ], cyl('Misfires', ['4B23', '4B24', '4B25', '4B30', '4B31', '4B32'], { d: 0 }),
-    cyl('Rough running', ['4A30', '4A31', '4A32', '4A33', '4A34', '4A35'], { d: 1 })) },
+    ], cyl('Misfires', MIS.slice(0, 6), { d: 0 }),
+    cyl('Misfires', MIS.slice(6), { d: 0, only: 'twin' }, 7),
+    // every cylinder's misfires on one gauge, side by side (main.js: the entries above this unit has)
+    [{ name: 'Misfires, all cylinders', all: 'Misfires, cylinder ', d: 0 }],
+    // the same counters added up over the drive (the counters themselves fall back: they count over a moving window)
+    cyl('Misfires this drive', MIS.slice(0, 6), { d: 0, count: 'rise' }),
+    cyl('Misfires this drive', MIS.slice(6), { d: 0, count: 'rise', only: 'twin' }, 7),
+    [{ name: 'Misfires this drive, all cylinders', all: 'Misfires this drive, cylinder ', d: 0 }],
+    cyl('Rough running', ['4A30', '4A31', '4A32', '4A33', '4A34', '4A35'], { d: 1 }),
+    cyl('Rough running', ['4A43', '4A44'], { d: 1, only: 'twin' }, 7)) },
     { group: 'VANOS and Valvetronic', items: [
         { name: 'Intake camshaft (VANOS)', c: ['452E'], u: '°', d: 1 },
         { name: 'Intake camshaft target', c: ['452B'], u: '°', d: 1 },
@@ -98,14 +137,14 @@ const DME = [
         { name: 'Intake valve lift target', c: ['4603'], u: 'mm', d: 2 },
     ] },
     { group: 'Mixture and injectors', items: [
-        { name: 'Lambda', c: ['5889', '5640', 'OBD 34'], d: 3, bad: [65535] },
-        { name: 'Lambda target', c: ['5816', 'OBD 44'], d: 3, bad: [65535] },
+        { name: 'Lambda', c: ['5889', '5640', 'OBD 34'], d: 3, bad: [65535], lambda: true },
+        { name: 'Lambda target', c: ['5816', 'OBD 44'], d: 3, bad: [65535], lambda: true },
         { name: 'Short term fuel trim', c: ['OBD 06'], u: '%', d: 1 },
         { name: 'Long term fuel trim', c: ['OBD 07'], u: '%', d: 1 },
         { name: 'Mixture adaptation (factor)', c: ['4A9D'], d: 3 },
         { name: 'Injector flow adaptation (mean)', c: ['546E'], d: 3 },
-    ].concat(cyl('Injector correction', ['55B4', '55B5', '55B6', '55B7', '55B8', '55B9'], { d: 3 })) },
-    { group: 'Battery and charging', items: [
+    ].concat(bank('Injector correction', INJ, { d: 3 })) },
+    { group: '12 V', items: [
         { name: 'Battery voltage', c: ['5853', 'OBD 42'], u: 'V', d: 2 },
         { name: 'Battery current', c: ['5852'], u: 'A', d: 1 },
         { name: 'Battery temperature', c: ['5854'], u: '°C', d: 0 },
@@ -127,10 +166,86 @@ const DME = [
     ] },
 ];
 
+/**
+ * The second engine unit (0x13) of a twin-unit engine: its own bank's values, in the master's identifiers (the
+ * pair's SGBDs are the same, as S63TU_R0 / S63TU_L0 are), shown on the Engine page under "Bank 2". perBank:
+ * cylinders per bank (4 on a V8): its cylinders are named perBank + 1 ..
+ */
+function BANK2(perBank) {
+    const n = Math.max(1, Math.min(4, perBank || 4));
+    return [
+        { group: 'Ignition and knock', items: cyl('Ignition angle', IGN.slice(0, n), { u: '°', d: 1 }, n + 1).concat([
+            { name: 'Knock detected', c: ['4A36'], map: { 0: 'no', 1: 'YES' } },
+            { name: 'Knocks this drive', c: ['4A36'], count: 'onset', d: 0 },
+            { name: 'Knock control retard (mean)', c: ['554C'], u: '°', d: 1 },
+            { name: 'Knock control adaptation', c: ['554A'], u: '°', d: 1 },
+        ]) },
+        { group: 'Boost and air', items: [
+            { name: 'Charge pressure (absolute)', c: ['4205', '57C1'], u: 'bar', d: 2 },
+            { name: 'Boost target (absolute)', c: ['4AB0'], u: 'bar', d: 2 },
+            { name: 'Boost control deviation', c: ['4536'], u: 'hPa', d: 0 },
+            { name: 'Wastegate position (0 = closed)', c: ['5927'], u: '%', d: 0 },
+            { name: 'Wastegate actuator duty cycle', c: ['4AAB'], u: '%', d: 0 },
+        ] },
+        { group: 'VANOS and Valvetronic', items: [
+            { name: 'Intake camshaft (VANOS)', c: ['452E'], u: '°', d: 1 },
+            { name: 'Intake camshaft target', c: ['452B'], u: '°', d: 1 },
+            { name: 'Exhaust camshaft (VANOS)', c: ['452C'], u: '°', d: 1 },
+            { name: 'Exhaust camshaft target', c: ['452A'], u: '°', d: 1 },
+        ] },
+        { group: 'Mixture and injectors', items: [
+            { name: 'Lambda', c: ['5889', '5640'], d: 3, bad: [65535], lambda: true },
+            { name: 'Lambda target', c: ['5816'], d: 3, bad: [65535], lambda: true },
+            { name: 'Mixture adaptation (factor)', c: ['4A9D'], d: 3 },
+            { name: 'Injector flow adaptation (mean)', c: ['546E'], d: 3 },
+        ].concat(cyl('Injector correction', INJ.slice(0, n), { d: 3 }, n + 1)) },
+        { group: 'Fuel and exhaust', items: [
+            { name: 'Fuel consumption', c: ['5656'], u: 'l/h', d: 1 },
+            { name: 'Exhaust after catalyst (model)', c: ['5896', '582F'], u: '°C', d: 0 },
+            { name: 'Particulate filter', c: ['579B'], u: '°C', d: 0 },
+            { name: 'Particulate filter: soot', c: ['5444', '5774'], u: 'g', d: 1 },
+            { name: 'Catalyst oxygen storage', c: ['5433'], u: 'mg', d: 0, bad: [0] },
+            { name: 'Engine unit', c: ['5821'], u: '°C', d: 0 },
+        ] },
+    ];
+}
+
+const BY_SGBD = {
+    BATT48: [
+        { group: '48 V battery', items: [
+            { name: 'Battery voltage', c: ['AA56/0'], u: 'V', d: 2 },
+            { name: 'Battery current (negative = charging)', c: ['AA56/1'], u: 'A', d: 1 },
+            { name: 'Highest cell temperature', c: ['AA56/2'], u: '°C', d: 0 },
+            { name: 'State of charge (SOC)', c: ['AA56/7'], u: '%', d: 0 },
+            { name: 'SOC estimate quality', c: ['AA56/8'], u: '%', d: 0 },
+            { name: 'Pack voltage', c: ['AA56/9'], u: 'V', d: 2 },
+            { name: 'Nominal capacity', c: ['AA56/10'], u: 'Ah', d: 1 },
+            { name: 'Current capacity', c: ['AA56/15'], u: 'Ah', d: 1 },
+            { name: 'State of health (SOH)', c: ['AA56/18'], u: '%', d: 0 },
+            { name: 'Capacity SOH (separate estimate)', c: ['50AC'], u: '%', d: 0 },
+        ] },
+    ],
+    PCU48: [
+        { group: '48 V / 12 V converter', items: [
+            { name: 'Energy flow (converter mode)', c: ['DA90/6'], map: {
+                3: 'Passive standby', 5: 'Error', 6: 'Precharge', 8: 'Active standby',
+                9: '48 V -> 12 V (buck)', 10: '12 V -> 48 V (boost)', 12: 'Emergency mode', 13: 'Crash',
+                14: 'Diagnostic boost', 15: 'Diagnostic buck', 255: 'Invalid',
+            } },
+            { name: '12 V side voltage', c: ['DA90/0'], u: 'V', d: 2 },
+            { name: '48 V side voltage', c: ['DA90/1'], u: 'V', d: 2 },
+            { name: '12 V current', c: ['DA90/2'], u: 'A', d: 1 },
+            { name: '48 V current', c: ['DA90/3'], u: 'A', d: 1 },
+            { name: '12 V power', c: ['DA90/4'], u: 'W', d: 0 },
+            { name: '48 V power', c: ['DA90/5'], u: 'W', d: 0 },
+        ] },
+    ],
+};
+
 // unit conversions: from -> to -> factor
 const CONVERT = {
     hPa: { bar: 0.001 }, kPa: { bar: 0.01, hPa: 10 }, MPa: { bar: 10 }, 'ml/s': { 'l/h': 3.6 }, 'g/s': { 'kg/h': 3.6 },
-    cl: { l: 0.01 }, min: { h: 1 / 60 }, s: { h: 1 / 3600 }, '°CA': { '°': 1 }, '°C': { '°': 1 },
+    mV: { V: 0.001 }, cl: { l: 0.01 }, min: { h: 1 / 60 }, s: { h: 1 / 3600 }, '°CA': { '°': 1 }, '°C': { '°': 1 },
 };
 
-module.exports = { 0x12: DME, CONVERT };
+module.exports = { 0x12: DME, bySgbd: BY_SGBD, CONVERT, BANK2 };

@@ -1,6 +1,6 @@
 'use strict';
 /**
- * screens.js - the Gauges pages: screens of your own, a layout of gauges in the OEM (G20 sport display)
+ * screens.js - the Gauges pages: screens of your own (up to 6 gauges each), a layout of gauges in the OEM (G20 sport display)
  * style from kit/gauges.js, each showing one value (a car signal, the trip computer's or the engine
  * unit's). Drawn full screen in the app and, the one Settings > Home-screen widget names, on the
  * home-screen widget (a picture of about 384 x 256).
@@ -11,6 +11,8 @@
  *            the values seen so far
  *   DEFAULTS the screens a new install starts with: made of car signals only, so they work on any car
  */
+const UNITS = require('./units');
+
 const LAYOUTS = [
     { id: 'dial2', name: 'Dial + 2 numbers', slots: ['dial', 'num', 'num'] },
     { id: 'dial3', name: 'Dial + 3 numbers', slots: ['dial', 'num', 'num', 'num'] },
@@ -19,8 +21,10 @@ const LAYOUTS = [
     { id: 'bars2', name: '2 bars', slots: ['bar', 'bar'] },
     { id: 'bar3', name: 'Bar + 3 numbers', slots: ['bar', 'num', 'num', 'num'] },
     { id: 'nums4', name: '4 numbers', slots: ['num', 'num', 'num', 'num'] },
+    { id: 'dial5', name: 'Dial + 4 numbers', slots: ['dial', 'num', 'num', 'num', 'num'] },
+    { id: 'nums6', name: '6 numbers', slots: ['num', 'num', 'num', 'num', 'num', 'num'] },
 ];
-const MAX_SLOTS = 4, MAX_SCREENS = 6;
+const MAX_SLOTS = 6, MAX_SCREENS = 6;
 const PEAK_MS = 3000;           // the peak mark stays this long after the last new high (OEM "hang")
 const KINDS = { dial: 'dial', bar: 'bar', num: 'number' };
 
@@ -36,26 +40,29 @@ const nextLayout = (id) => LAYOUTS[(LAYOUTS.indexOf(layout(id)) + 1) % LAYOUTS.l
 /* ---------- scales: [min, max, { warn, red (zones from there), div (dial numbers / div), grow }] ---------- */
 const OIL = [40, 150, { warn: 130, red: 140 }], COOLANT = [40, 130, { warn: 112, red: 120 }];
 const RPM = [0, 7000, { red: 6500, div: 1000 }];        // B58: limiter at about 7000 rpm
+// torque, power and the tank start at a B58's and grow with what the car shows (a V8: 750 Nm, 460 kW, 68-83 l)
+const TQ = [0, 600, { grow: true }], KW = [0, 300, { grow: true }], TANK = [0, 59, { grow: true }];
 const BY_SIGNAL = {
-    rpm: RPM, torque: [0, 600], power: [0, 300], powerPct: [0, 100], torquePct: [0, 100], pedal: [0, 100],
+    rpm: RPM, torque: TQ, power: KW, powerPct: [0, 100], torquePct: [0, 100], pedal: [0, 100],
     boost: [0, 2, { grow: true }], coolant: COOLANT, oil: OIL, oil2: OIL,
-    tank: [0, 59], tankL: [0, 30], tankR: [0, 30], range: [0, 800], flow: [0, 40, { grow: true }], instant: [0, 30, { grow: true }],
+    tank: TANK, tankL: [0, 30], tankR: [0, 30], range: [0, 800], flow: [0, 40, { grow: true }], instant: [0, 30, { grow: true }],
     speed: [0, 260], gLong: [-1.2, 1.2], gLat: [-1.5, 1.5], steer: [-540, 540], outside: [-30, 50], battery: [0, 100],
     tcKm: [0, 50, { grow: true }], tcFuel: [0, 5, { grow: true }], tcAvg: [0, 20, { grow: true }],
 };
 ['FL', 'FR', 'RL', 'RR'].forEach((c) => { BY_SIGNAL['p' + c] = [1.5, 3.5]; BY_SIGNAL['pt' + c] = [1.5, 3.5]; BY_SIGNAL['t' + c] = [-20, 100]; });
 const BY_USEFUL = {
     'Engine speed': RPM, 'Engine load': [0, 100], 'Accelerator pedal': [0, 100], 'Throttle': [0, 100],
-    'Engine torque': [0, 600], 'Engine power (engine unit)': [0, 300], 'Vehicle speed': [0, 260],
+    'Engine torque': TQ, 'Engine power (engine unit)': KW, 'Vehicle speed': [0, 260],
     'Coolant': COOLANT, 'Coolant, radiator outlet': [20, 120], 'Engine oil (after filter)': OIL, 'Engine oil in the sump': OIL,
     'Intake air': [-20, 80], 'Charge air before throttle': [-20, 100], 'Gearbox': [20, 130, { warn: 110, red: 120 }],
     'Oil pressure': [0, 6], 'Boost': [0, 2, { grow: true }], 'Charge pressure (absolute)': [0.8, 3, { grow: true }],
     'High pressure fuel (rail)': [0, 350], 'Low pressure fuel': [0, 8], 'Fuel consumption': [0, 40, { grow: true }],
-    'Fuel mass flow': [0, 30, { grow: true }], 'Fuel in the tank': [0, 59], 'Ignition angle': [-10, 50],
+    'Fuel mass flow': [0, 30, { grow: true }], 'Fuel in the tank': TANK, 'Ignition angle': [-10, 50],
 };
 const BY_UNIT = {
     '°C': [0, 150], bar: [0, 3, { grow: true }], '%': [0, 100], 'km/h': [0, 260], rpm: RPM, V: [10, 16], l: [0, 60],
-    kW: [0, 300], Nm: [0, 600], 'l/h': [0, 40, { grow: true }], 'l/100 km': [0, 30, { grow: true }], g: [-1.5, 1.5], km: [0, 1000],
+    kW: KW, Nm: TQ, 'l/h': [0, 40, { grow: true }], 'l/100 km': [0, 30, { grow: true }], g: [-1.5, 1.5], km: [0, 1000],
+    mpg: [0, 60, { grow: true }],
 };
 /** the smallest 1 / 2 / 2.5 / 5 x 10^n at or above v */
 function niceCeil(v) {
@@ -74,8 +81,30 @@ function niceUp(v) {
  * useful = its Useful entry's name, seen = { lo, hi } of the values so far (ranges that grow, and values without one).
  */
 function scale(key, useful, unit, seen) {
+    // in °F: the °C scale, its ends rounded out to tens of °F (the zones where they are)
+    if (unit === '°F') {
+        const F = (c) => c * 1.8 + 32, C = (f) => (f - 32) / 1.8;
+        const c = scale(key, useful, '°C', seen ? { lo: C(seen.lo), hi: C(seen.hi) } : null);
+        return {
+            min: Math.floor(F(c.min) / 10) * 10, max: Math.ceil(F(c.max) / 10) * 10,
+            zones: c.zones.map((z) => ({ from: F(z.from), to: z.to === c.max ? Math.ceil(F(c.max) / 10) * 10 : F(z.to), color: z.color })),
+            div: c.div, red: c.red !== undefined ? F(c.red) : undefined,
+        };
+    }
+    // another unit Settings converts to (psi, lb-ft, hp, mph, gal ...): the scale in the car's unit, its ends rounded
+    // out to round numbers; mpg runs the other way round from l/100 km: its own scale, or from the values seen
+    const conv = UNITS.back(unit);
+    if (conv && !conv.inverse && conv.base !== unit) {
+        const to = (x) => x * conv.k + conv.o, from = (x) => (x - conv.o) / conv.k;
+        const c = scale(key, useful, conv.base, seen ? { lo: from(seen.lo), hi: from(seen.hi) } : null);
+        const step = niceCeil((to(c.max) - to(c.min)) / 10), lo = Math.floor(to(c.min) / step + 1e-9) * step, hi = Math.ceil(to(c.max) / step - 1e-9) * step;
+        return {
+            min: lo, max: hi, zones: c.zones.map((z) => ({ from: to(z.from), to: z.to === c.max ? hi : to(z.to), color: z.color })),
+            div: c.div, red: c.red !== undefined ? to(c.red) : undefined,
+        };
+    }
     const sig = /^sig:/.test(key || '') ? key.slice(4) : null;
-    const s = (sig && BY_SIGNAL[sig]) || (useful && BY_USEFUL[useful]) || BY_UNIT[unit] || null;
+    const s = conv && conv.inverse ? BY_UNIT[unit] || null : (sig && BY_SIGNAL[sig]) || (useful && BY_USEFUL[useful]) || BY_UNIT[unit] || null;
     let min, max;
     const o = (s && s[2]) || {};
     if (s) {
@@ -120,6 +149,12 @@ function boxes(L, x, y, w, h, small) {
         case 'bars2': return [{ x, y, w, h: half }, { x, y: y + half + g, w, h: half }];
         case 'bar3': return [{ x, y, w, h: half }].concat(row(3, y + half + g, half, x, w));
         case 'nums4': return small ? row(2, y, half, x, w).concat(row(2, y + half + g, half, x, w)) : row(4, y, h, x, w);
+        case 'dial5': {
+            // the dial on the left, four numbers two by two next to it
+            const dw = small ? Math.min(h, w * 0.4) : Math.min(520, w * 0.34), rx = x + dw + g, rw = w - dw - g;
+            return [{ x, y, w: dw, h }].concat(row(2, y, half, rx, rw), row(2, y + half + g, half, rx, rw));
+        }
+        case 'nums6': return row(3, y, half, x, w).concat(row(3, y + half + g, half, x, w));
         default: return row(n, y, h, x, w);          // dials side by side
     }
 }
@@ -133,13 +168,30 @@ function draw(cv, t, G, L, slots, box, small, hl, fit) {
     boxes(L, box.x, box.y, box.w, box.h, small).forEach((b, i) => {
         const s = slots[i] || { empty: true };
         // a text (gear 'D4', 'standing' ...) shows as a number would, whatever the gauge
-        const kind = s.empty ? 'empty' : !isNum(s.n) && s.text && !s.dim ? 'num' : L.slots[i];
+        // every cylinder's misfires: their cells, whatever the gauge
+        const kind = s.empty ? 'empty' : s.cyls && isNum(s.n) ? 'cyls' : !isNum(s.n) && s.text && !s.dim ? 'num' : L.slots[i];
         (small ? SMALL : FULL)[kind](cv, t, G, s, b, fit, i);
         if (i === hl) cv.strokeRoundRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8, 8, 3, t.sel || t.accent);
     });
 }
 
 const valueOf = (s) => (isNum(s.n) ? s.n : null);
+/** a cylinder well ahead of the others: 5 or more, and at least 3 times the cylinders' median */
+function standsOut(c, cyls) {
+    const v = cyls.filter(isNum).sort((a, b) => a - b), med = v.length ? v[Math.floor((v.length - 1) / 2)] : 0;
+    return isNum(c) && c >= 5 && c >= 3 * med;
+}
+/** a cell per cylinder in (x, y, w, h): its number over its count (names: the cylinders' numbers; small: the count only) */
+function cylCells(cv, t, G, s, x, y, w, h, small) {
+    const n = s.cyls.length, gap = small ? 4 : 8, cw = (w - gap * (n - 1)) / n;
+    s.cyls.forEach((c, i) => {
+        const cx = x + i * (cw + gap), hit = standsOut(c, s.cyls), name = String((s.names && s.names[i]) || i + 1);
+        cv.roundRect(cx, y, cw, h, small ? 5 : 8, G.withAlpha(hit ? t.warn : t.track, hit ? 0.25 : 0.9));
+        const cz = Math.max(12, Math.round(Math.min(small ? 26 : 56, cw * 0.42, h * (small ? 0.62 : 0.42))));
+        if (!small) cv.text((cw > 84 ? 'Cyl ' : '') + name, cx + cw / 2, y + Math.min(30, h * 0.36), Math.min(22, Math.max(14, Math.round(cw * 0.26))), t.dim, { align: 'center', font: 'bold' });
+        cv.text(isNum(c) ? String(c) : '-', cx + cw / 2, small ? y + h / 2 + cz * 0.36 : y + h - Math.max(6, h * 0.14), cz, !isNum(c) ? t.dim : hit ? t.warn : t.text, { align: 'center', font: 'num' });
+    });
+}
 const FULL = {
     empty(cv, t, G, s, b, fit, i) {
         G.panel(cv, t, b.x, b.y, b.w, b.h, 'Gauge ' + (i + 1));
@@ -161,6 +213,14 @@ const FULL = {
             ramp: 'hot', limit: s.sc.red !== undefined ? s.sc.red : s.sc.max,
         });
     },
+    // the total big, a cell per cylinder below it
+    cyls(cv, t, G, s, b, fit) {
+        G.panel(cv, t, b.x, b.y, b.w, b.h, fit(cv, s.name, 26, b.w - 36, { font: 'bold' }));
+        const ch = Math.max(44, Math.min(150, b.h * 0.42)), big = Math.max(34, Math.min(110, b.h - ch - 90));
+        const tw = cv.text(numText(s), b.x + 18, b.y + 52 + big * 0.8, big, s.n === 0 ? t.text : s.cyls.some((c) => standsOut(c, s.cyls)) ? t.warn : t.text, { font: 'num' });
+        if (b.w - tw > 180) cv.text('total', b.x + 30 + tw, b.y + 52 + big * 0.8, 24, t.dim);
+        cylCells(cv, t, G, s, b.x + 18, b.y + b.h - 16 - ch, b.w - 36, ch, false);
+    },
     num(cv, t, G, s, b, fit) {
         const name = fit(cv, s.name, 26, b.w - 36, { font: 'bold' });
         if (isNum(s.n)) {
@@ -179,7 +239,7 @@ const FULL = {
 /** the widget's: no panels (the home screen draws the widget's background), small labels */
 // (letter spacing isn't in the measured width: 15 % kept for it)
 // (bright: over the home screen's background the theme's dim grey is hard to read)
-const label = (cv, t, G, s, x, y, w, fit, align) => cv.text(fit(cv, short(s).toUpperCase(), 13, w * 0.85, { font: 'bold' }), x, y, 13, G.withAlpha(t.text, 0.78), { align: align || 'left', font: 'bold', spacing: 1 });
+const label = (cv, t, G, s, x, y, w, fit, align) => cv.text(fit(cv, short(s), 13, w * 0.85, { font: 'bold' }), x, y, 13, G.withAlpha(t.text, 0.78), { align: align || 'left', font: 'bold', spacing: 0.3 });
 /** a name without its explanation in brackets, for the widget's small labels */
 const short = (name) => String(name).replace(/\s*\([^)]*\)\s*$/, '') || String(name);
 /** a number and its unit as big as fits in w (at most `size`); returns nothing */
@@ -202,6 +262,11 @@ function bigNumber(cv, t, s, x, y, w, size, fit, align) {
 }
 const SMALL = {
     empty() {},
+    cyls(cv, t, G, s, b, fit) {
+        label(cv, t, G, s.name, b.x, b.y + 16, b.w, fit);
+        const h = Math.max(22, Math.min(64, b.h - 28));
+        cylCells(cv, t, G, s, b.x, b.y + 24 + Math.max(0, (b.h - 28 - h) / 2), b.w, h, true);
+    },
     dial(cv, t, G, s, b, fit) {
         const r = Math.min(b.w / 2 - 4, b.h / 2 - 6), cx = b.x + b.w / 2, cy = b.y + b.h / 2 - 2;
         G.radial(cv, t, cx, cy, r, {
@@ -215,7 +280,7 @@ const SMALL = {
         // the sport display bar, its label shortened to leave room for the value
         const vw = cv.textWidth(isNum(s.n) ? numText(s) : '--', 44, { font: 'num' }) + (s.u ? cv.textWidth(' ' + s.u, 26) : 0);
         G.bar(cv, t, b.x, b.y + Math.max(0, (b.h - 92) / 2), b.w, 92, {
-            label: fit(cv, short(s.name).toUpperCase(), 22, (b.w - vw - 24) * 0.88, { font: 'bold' }), value: valueOf(s), unit: s.u, decimals: s.d,
+            label: fit(cv, short(s.name), 22, (b.w - vw - 24) * 0.88, { font: 'bold' }), value: valueOf(s), unit: s.u, decimals: s.d,
             min: s.sc.min, max: s.sc.max, niceMax: true, ramp: 'hot', peak: s.peak, zones: s.sc.zones,
         });
     },
