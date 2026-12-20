@@ -804,7 +804,7 @@ mgu.run({
             cv.text(name, x + 88, y + 28, 20, t.dim, { font: 'bold', spacing: 0.3 });
             const v = fault || (!G.isNum(drive) ? '--' : on ? Math.round(drive) + ' %' : 'off');
             cv.text(v, x + 88, y + 62, 30, fault ? t.crit : on ? GO : G.isNum(drive) ? t.text : t.dim, { font: 'bold' });
-            const side = [G.isNum(temp) && Math.round(T(temp)) + tU(), G.isNum(amp) && on && amp.toFixed(1) + ' A'].filter(Boolean).join('  ');
+            const side = [G.isNum(temp) && Math.round(T(temp)) + tU(), G.isNum(amp) && (on || amp >= 0.3) && amp.toFixed(1) + ' A'].filter(Boolean).join('  ');
             if (side) cv.text(side, x + w - 12, y + 60, 20, t.dim, { align: 'right' });
             if (G.isNum(after) && after > 0 && (run || on)) cv.text((run ? 'will run on ' : 'runs on ') + shortTime(after), x + w - 12, y + 80, 17, t.dim, { align: 'right' });
         }
@@ -881,8 +881,10 @@ mgu.run({
             row(264, vName, G.isNum(x.valve) ? pct(x.valve) : pct(x.kft));
             note(264, vName, G.isNum(x.valve) && G.isNum(x.valveSet) && Math.abs(x.valveSet - x.valve) >= 2 && 'moving to ' + Math.round(x.valveSet) + ' %');
             // the two electric pumps: each turns as fast as it is driven, with its own temperature and current
-            pumpTile(cv, t, 952, 282, 'Turbo pump', pump.fault ? 'FAULT' : null, x.pump, x.pumpTemp, x.pumpAmp, x.afterRun, run);
-            pumpTile(cv, t, 1258, 282, 'Intercooler pump', null, x.icPump, x.icTemp, x.icAmp, x.icAfter, run);
+            // (the PWM figure, else the LIN output, else the pump's own speed: whichever this car's DME answers)
+            const first = (a, b, c) => (G.isNum(a) ? a : G.isNum(b) ? b : G.isNum(c) ? c : null);
+            pumpTile(cv, t, 952, 282, 'Turbo pump', pump.fault ? 'FAULT' : null, first(x.pump, x.pumpLin, x.pumpSpd), x.pumpTemp, x.pumpAmp, x.afterRun, run);
+            pumpTile(cv, t, 1258, 282, 'Intercooler pump', null, first(x.icPump, x.icLin, x.icSpd), x.icTemp, x.icAmp, x.icAfter, run);
             const airT = [G.isNum(x.intake) && 'intake air ' + deg(x.intake), G.isNum(x.charge) && 'charge air ' + deg(x.charge), G.isNum(d.ambient) && 'outside ' + deg(d.ambient)].filter(Boolean).join('   ');
             if (airT) cv.text(airT, 952, 392, 20, t.dim);
 

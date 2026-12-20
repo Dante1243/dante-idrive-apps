@@ -96,6 +96,12 @@ const COOL = {
     // the low temperature circuit, which has no coolant sensor of its own (a little above the coolant itself)
     pumpTemp: one('560A', { signed: true, offset: -50, min: -40, max: 160 }),                // turbo coolant pump, C
     icTemp: one('560F', { signed: true, offset: -50, min: -40, max: 160 }),                  // charge air cooler pump, C
+    // a car with LIN pumps answers neither 6504 nor 6506 (a G20 330i, 2026-12-22): the LIN output, of 250, as %,
+    // and the pump's own speed figure the same way. For the Cooling tab only: the heat model keeps to 6504
+    pumpLin: one('6510', { bytes: 1, factor: 0.4, min: 0, max: 100 }),                       // turbo coolant pump, LIN output, %
+    icLin: one('6511', { bytes: 1, factor: 0.4, min: 0, max: 100 }),                         // charge air cooler pump, LIN output, %
+    pumpSpd: one('40E6', { bytes: 1, at: 5, factor: 0.4, min: 0, max: 102 }),                // turbo coolant pump's own speed, %
+    icSpd: one('40E7', { bytes: 1, at: 5, factor: 0.4, min: 0, max: 102 }),                  // charge air cooler pump's own speed, %
     pumpAmp: one('40E6', { bytes: 1, at: 2, factor: 0.2, min: 0, max: 40 }),                 // turbo coolant pump current, A
     icAmp: one('40E7', { bytes: 1, at: 2, factor: 0.2, min: 0, max: 40 }),                   // charge air cooler pump current, A
     intake: one('580F', { bytes: 1, factor: 0.75, offset: -48, min: -40, max: 150 }),        // intake air, C
