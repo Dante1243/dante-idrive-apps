@@ -90,17 +90,23 @@ if (glyph === 'gauge') {
     for (let i = 0; i < 3; i++) c.roundRect(22 + i * 22, 52, 16, 36, 3, i < 2 ? '#2fd27a' : W);
     c.polyline([[96, 46], [84, 72], [100, 72], [88, 96]], 6, A);
 } else if (glyph === 'history') {
-    // a clock run backwards (the car's past): the ring open at the top left with an arrow head there, the hands, one in the accent
-    c.arc(70, 72, 42, 50, -40, 262, W, { round: true });
+    // Car History, drawn flat and filled like E85 Blend's pump, in the white and red of the other tiles: a clock with a lit side, an open
+    // face and pale hands, an arrow round it against the clock, and the pump's base bar under it
+    const BODY = '#c9ced6', LIT = '#ffffff', MID = '#e1001a', PALE = '#ffffff';
+    const cx = 72, cy = 72, r = 33;
+    c.arc(cx, cy, r - 10, r, 0, 360, BODY);             // a ring, not a disc: the tile shows through its face
+    c.arc(cx, cy, r - 10, r, 5, 150, LIT);                     // the lit side, as the pump's slanted highlight
+    c.line(cx, cy, cx, cy - 15, 6, PALE);
+    { const [hx, hy] = pt(cx, cy, 12, 120); c.line(cx, cy, hx, hy, 6, PALE); }
+    c.circle(cx, cy, 5, PALE);
+    // the arrow: over the top from the right, its head on the left pointing down
+    const a0 = -68, a1 = 84, ra = 47;
+    c.arc(cx, cy, ra - 4.5, ra + 4.5, a0, a1, MID, { round: true });
     {
-        // the head: its tip a little on from the ring's end, against the clock, two barbs back from it
-        const [ex, ey] = pt(70, 72, 46, -40), tx = -Math.cos(rad(-40)), ty = -Math.sin(rad(-40)), ax = ex + tx * 8, ay = ey + ty * 8;
-        [-42, 42].forEach((d) => { const co = Math.cos(rad(d)), si = Math.sin(rad(d)), bx = -tx * co + ty * si, by = -tx * si - ty * co; c.line(ax, ay, ax + bx * 24, ay + by * 24, 8, W); });
+        const [ex, ey] = pt(cx, cy, ra, a0), tx = -Math.cos(rad(a0)), ty = -Math.sin(rad(a0)), nx = Math.sin(rad(a0)), ny = -Math.cos(rad(a0));
+        c.triangle([[ex + tx * 15, ey + ty * 15], [ex + nx * 11 - tx * 2, ey + ny * 11 - ty * 2], [ex - nx * 11 - tx * 2, ey - ny * 11 - ty * 2]], MID);
     }
-    c.line(70, 72, 70, 44, 7, W);
-    { const [hx, hy] = pt(70, 72, 24, 115); c.line(70, 72, hx, hy, 7, A); }
-    c.circle(70, 72, 7, W);
-    c.fillRect(40, 128, 60, 6, W);
+    c.roundRect(38, 112, 68, 8, 4, LIT);
 } else if (glyph === 'wrench') {
     // wrench (service) + oil drop
     c.line(36, 104, 86, 54, 14, W);
