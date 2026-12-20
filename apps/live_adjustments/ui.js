@@ -46,6 +46,7 @@ function draw(cv, G, t, v, act) {
     if (page === 'Max Cooling') return drawCooling(cv, G, t, v.tune || {}, act || {}, bottom);
     if (page === 'Burbles') return drawBurbles(cv, G, t, v.tune || {}, act || {}, bottom);
     if (page === 'Active Sound') return drawAsd(cv, G, t, v.tune || {}, act || {}, bottom);
+    if (page === 'Intercooler') return drawIntercool(cv, G, t, v.intercool || {}, act || {}, bottom);
     if (page === 'xDrive') return drawXDrive(cv, G, t, v.xdrive || {}, act || {}, bottom);
     if (page === 'xDrive live') return drawXDriveLive(cv, G, t, v.xlive || {}, v.xdrive || {}, bottom);
 
@@ -229,6 +230,32 @@ function drawAsd(cv, G, t, m, act, bottom) {
     noteLine(cv, G, t, m, bottom);
     buttonRow(cv, G, t, [['On', act.asd && act.asd(true), m.asd === true],
         ['Off', act.asd && act.asd(false), m.asd === false]], bottom, 236, m.busy, 'la_asd');
+    return cv;
+}
+
+/** Intercooler (this fork, intercool.js): the fan lit while the app holds MAX, each actuator's answer, what the DME reads back. */
+function drawIntercool(cv, G, t, m, act, bottom) {
+    const on = !!m.active, ice = t.accent2 || '#81c4ff', go = t.go || '#2fd27a', warn = t.warn || '#d29922';
+    const num = (v) => typeof v === 'number' && isFinite(v);
+    const r = Math.min(96, (bottom - G.TOP - 210) / 2), fx = 330, fy = G.TOP + 30 + r + 10;
+    drawFan(cv, G, t, fx, fy, r, on ? ice : G.withAlpha('#ffffff', 0.35));
+    cv.text(on ? 'MAX' : 'OEM', fx, fy + r + 62, 48, on ? ice : t.text, { align: 'center', font: 'bold', spacing: 0.3 });
+    // each actuator: on this car or not, and what the engine unit answered
+    const x0 = 640, b = m.back || {};
+    const reads = [num(b.flapDeg) ? 'at ' + Math.round(b.flapDeg) + '\u00B0' : '', num(b.pumpPct) ? Math.round(b.pumpPct) + ' %' : '', num(b.fanPct) ? Math.round(b.fanPct) + ' %' : ''];
+    (m.parts || []).forEach((p, i) => {
+        const y = G.TOP + 78 + i * 58;
+        const st = p.state || (p.has === null ? 'not looked for yet' : p.has ? 'ready' : 'not on this car');
+        const c = st === 'accepted' ? go : st === 'ready' || st === 'handed back' ? t.text : p.has === false || p.has === null ? t.dim : warn;
+        cv.text(p.name, x0, y, 26, t.dim, { font: 'bold', spacing: 0.3 });
+        cv.text(st, x0 + 300, y, 26, c, { font: 'bold' });
+        if (reads[i]) cv.text('the car says ' + reads[i], x0 + 560, y, 22, t.dim);
+    });
+    if (num(b.chargeC)) cv.text('Charge air ' + Math.round(b.chargeC) + '\u00B0C', x0, G.TOP + 78 + 3 * 58, 26, t.text, { font: 'bold' });
+    const rpmText = m.rpm == null ? 'Engine speed unknown' : m.running ? 'Engine running · ' + Math.round(m.rpm) + ' rpm' : 'Engine off · needs over ' + (m.minRpm || 500) + ' rpm';
+    cv.text(m.blocked ? 'Stop all is on' : rpmText, W / 2, bottom - 108, 16, m.blocked ? warn : t.dim, { align: 'center', font: 'label' });
+    noteLine(cv, G, t, m, bottom);
+    buttonRow(cv, G, t, [['Max', act.icMax, on], ['OEM', act.icOem, !on]], bottom, 236, m.busy, 'la_ic');
     return cv;
 }
 

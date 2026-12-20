@@ -4,6 +4,8 @@
  *   Exhaust Flap - BMW's own 0x60FD on the DME (controller.js + adapters), always there;
  *   Engine Map / Max Cooling / Burbles / Active Sound - the tune picked in Settings
  *   ("Tuning software": Off, BM3, MHD) gets its own tabs (tune.js). Off sends nothing;
+ *   Intercooler - EXPERIMENTAL (this fork), only with its setting on: flaps open, the charge air cooler's pump and
+ *     the fan at their top speed, or everything handed back (intercool.js);
  *   xDrive - EXPERIMENTAL, xDrive off until the ignition cycle (xdrive.js), only with its setting on;
  *   xDrive by the steering wheel - EXPERIMENTAL, hold the cruise Cancel key 4 s: off / back on (cancel_hold.js),
  *     its own setting, only with xDrive on; the BDC's key status is read, nothing else is sent;
@@ -31,6 +33,7 @@ const { Controller, REFRESH_KEYS } = require('./controller');
 const { TuneControl } = require('./tune');
 const { XDriveControl } = require('./xdrive');
 const { XDriveLive } = require('./xdrive_live');
+const { Intercool } = require('./intercool');
 const { CancelHold } = require('./cancel_hold');
 const { rescan, EVERY_MS: RESCAN_MS } = require('./rescan');
 const Car = require('./kit/car');
@@ -43,8 +46,8 @@ const RPM_STALE_MS = 5000;          // the Close rpm guard: an engine speed olde
 
 /** The tabs this car gets: Exhaust Flap always, the picked tune's pages, xDrive when switched on, xDrive live with
  * it or on a car that showed it has xDrive. */
-function pagesFor(f, xdrive, live) {
-    return ['Exhaust Flap'].concat(f.map ? ['Engine Map'] : [], f.cooling ? ['Max Cooling'] : [],
+function pagesFor(f, xdrive, live, intercool) {
+    return ['Exhaust Flap'].concat(intercool ? ['Intercooler'] : [], f.map ? ['Engine Map'] : [], f.cooling ? ['Max Cooling'] : [],
         f.burbles ? ['Burbles'] : [], f.asd ? ['Active Sound'] : [], xdrive ? ['xDrive'] : [], xdrive || live ? ['xDrive live'] : []);
 }
 
@@ -86,11 +89,15 @@ mgu.run({
         // Stop all (kit/panic.js) from any app: the flap handed back to the DME (the OEM press, as the button), and no
         // flap, tune or xDrive request goes out until it ends (the tune and xDrive have no hand-back of their own)
         let panicked = false;
+        // the Intercooler tab (its setting): engine speed live and fresh only, quiet while xDrive is on the link
+        const intercool = new Intercool(ctx, { rpm, quiet: () => xdrive.reading || xdrive.busy });
         const setMode = controller.setMode.bind(controller);
         controller.setMode = (mode) => (panicked && mode !== 'OEM' ? Promise.resolve(controller.state) : setMode(mode));
         if (ctx.onPanic) {
             ctx.onPanic((on) => {
                 panicked = on;
+                const ic = intercool.panic(on);
+                if (ic) ic.then(repaint).catch((e) => log.error('stop all', e));
                 if (on && (controller.state.requested !== 'OEM' || ['OPEN', 'CLOSED'].indexOf(controller.state.confirmed) >= 0)) {
                     setMode('OEM').then(repaint).catch((e) => log.error('stop all', e));
                 }
@@ -120,13 +127,15 @@ mgu.run({
             asd: (on) => tuneAct(() => tune.setAsd(on)),
             xdriveOff: tuneAct(() => xdrive.requestOff()),
             xdriveOn: tuneAct(() => xdrive.requestOn()),
+            icMax: tuneAct(() => intercool.on()),
+            icOem: () => { const p = intercool.off(); repaint(); return p.then(repaint).catch((e) => log.error('intercooler', e)); },
         };
         // the PIN in front of the Engine Map and Burbles tabs (setting "PIN for Engine Map and Burbles"); locked again when the app leaves the screen
         const pin = new PinLock({ get: (k) => settings.get(k), set: (k, v) => settings.set(k, v) });
         acts.pinDigit = (n) => () => { pin.digit(n); repaint(); };
         acts.pinBack = () => { pin.back(); repaint(); };
         if (ui.onVisible) ui.onVisible((name, on) => { if (name === 'MAIN' && !on) pin.lock(); });
-        const pages = () => pagesFor(tune.features(), xdrive.enabled, xlive.seen);
+        const pages = () => pagesFor(tune.features(), xdrive.enabled, xlive.seen, intercool.enabled);
 
         const render = async () => {
             const v = controller.view();
@@ -149,6 +158,11 @@ mgu.run({
                 v.xdrive = xdrive.view();
                 v.xdrive.wheel = hold.view();
                 if (page === 'xDrive live') v.xlive = xlive.view();
+            }
+            if (page === 'Intercooler') {
+                const r = intercool.read();          // what the DME says of the flaps, pump and fan, only on this tab
+                if (r) r.then(repaint);
+                v.intercool = intercool.view();
             }
             const t = ctx.theme();
             const cv = ctx.canvas(UI.W, UI.H) || new Canvas(UI.W, UI.H);
@@ -174,6 +188,7 @@ mgu.run({
         settings.onChange((key) => Promise.resolve((REFRESH_KEYS.indexOf(key) >= 0 || lost()) && controller.refresh())
             .then(() => key === 'tuner' && tune.refresh())
             .then(() => key === 'xdrive' && xdrive.refresh())
+            .then(() => key === 'intercool' && intercool.refresh())
             .then(() => auto.settingsChanged(key))
             .then(repaint).catch((e) => log.error('settings', e)));
 
@@ -186,15 +201,18 @@ mgu.run({
         }, log).then((s) => log.info('drive mode ' + (s && s.error ? 'error: ' + s.error : 'subscribed')));
         // the Close rpm guard, also while the app is not on screen
         setInterval(() => { auto.tick().catch((e) => log.error('rpm', e)); xdrive.watchIgnition(); }, 250);
+        // the Intercooler's hold (MAX sent again every 15 s) and its hand-back when the engine stops, also off screen
+        setInterval(() => { const p = intercool.tick(); if (p) p.then(repaint).catch((e) => log.error('intercooler', e)); }, 500);
 
         await controller.start();        // read-only: detect DME + read state, no actuation
         await tune.start(controller.link);   // nothing at all while "Tuning software" is Off
         await xdrive.start(controller.link); // nothing at all while "xDrive (experimental)" is Off
         await xlive.start();
+        await intercool.start(controller.link); // nothing at all while "Intercooler (experimental)" is Off
         // the diagnostic link often comes up after the app started (at boot): detect again then
         // (the car came up: the DME starts on its own strategy, so what is wanted - Drive mode's - goes again)
         if (controller.link) controller.link.onAvailable((on) => controller.refresh().then(() => tune.refresh())
-            .then(() => xdrive.refresh()).then(() => (on ? auto.linkUp() : null)).then(repaint).catch((e) => log.error('link', e)));
+            .then(() => xdrive.refresh()).then(() => intercool.refresh()).then(() => (on ? auto.linkUp() : null)).then(repaint).catch((e) => log.error('link', e)));
         // the engine unit (armed) or the DSC (xDrive on) not found at start-up: looked for again, ignition on (rescan.js)
         setInterval(rescan({ car, dmeLost: lost, xdrive, controller, log, repaint }), RESCAN_MS);
         await render();

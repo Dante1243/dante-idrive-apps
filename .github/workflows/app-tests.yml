@@ -68,6 +68,7 @@ jobs:
       - run: node kit/tools/test_dme_exhaust.js
       - run: node kit/tools/test_turbo_report.js
       - run: node kit/tools/test_cooling.js
+      - run: node kit/tools/test_intercool.js
       - run: node kit/tools/test_cluster_render.js
       - run: node kit/tools/test_slot_lab.js
       - run: node kit/tools/test_e85.js
