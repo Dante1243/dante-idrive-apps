@@ -127,8 +127,9 @@ mgu.run({
             asd: (on) => tuneAct(() => tune.setAsd(on)),
             xdriveOff: tuneAct(() => xdrive.requestOff()),
             xdriveOn: tuneAct(() => xdrive.requestOn()),
-            icMax: tuneAct(() => intercool.on()),
-            icOem: () => { const p = intercool.off(); repaint(); return p.then(repaint).catch((e) => log.error('intercooler', e)); },
+            icMax: tuneAct(() => intercool.press('MAX')),
+            icOem: () => { const p = intercool.press('OEM'); repaint(); return p.then(repaint).catch((e) => log.error('intercooler', e)); },
+            icSport: tuneAct(() => intercool.press('SPORT')),      // Max while the car is in a Sport mode
         };
         // the PIN in front of the Engine Map and Burbles tabs (setting "PIN for Engine Map and Burbles"); locked again when the app leaves the screen
         const pin = new PinLock({ get: (k) => settings.get(k), set: (k, v) => settings.set(k, v) });
@@ -197,11 +198,12 @@ mgu.run({
             statusFESVehicleDynamicSwitchHMI: (s) => {
                 const p = auto.driveMode(s && s.actualValueModeDrivingExperience);
                 if (p) p.then(repaint);
+                intercool.driveMode(s && s.actualValueModeDrivingExperience);      // In Sport: its tick acts on it
             },
         }, log).then((s) => log.info('drive mode ' + (s && s.error ? 'error: ' + s.error : 'subscribed')));
         // the Close rpm guard, also while the app is not on screen
         setInterval(() => { auto.tick().catch((e) => log.error('rpm', e)); xdrive.watchIgnition(); }, 250);
-        // the Intercooler's hold (MAX sent again every 15 s) and its hand-back when the engine stops, also off screen
+        // the Intercooler's hold (MAX sent again every 15 s), In Sport, and its hand-back when the engine stops, also off screen
         setInterval(() => { const p = intercool.tick(); if (p) p.then(repaint).catch((e) => log.error('intercooler', e)); }, 500);
 
         await controller.start();        // read-only: detect DME + read state, no actuation

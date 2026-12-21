@@ -253,9 +253,11 @@ function drawIntercool(cv, G, t, m, act, bottom) {
     });
     if (num(b.chargeC)) cv.text('Charge air ' + Math.round(b.chargeC) + '\u00B0C', x0, G.TOP + 78 + 3 * 58, 26, t.text, { font: 'bold' });
     const rpmText = m.rpm == null ? 'Engine speed unknown' : m.running ? 'Engine running · ' + Math.round(m.rpm) + ' rpm' : 'Engine off · needs over ' + (m.minRpm || 500) + ' rpm';
-    cv.text(m.blocked ? 'Stop all is on' : rpmText, W / 2, bottom - 108, 16, m.blocked ? warn : t.dim, { align: 'center', font: 'label' });
+    // In Sport: which driving mode the car is in, and what that means here
+    const sportText = !m.follow ? '' : ' · In Sport: ' + (m.sport === null || m.sport === undefined ? 'waiting for the driving mode' : m.drive + (m.sport ? ', Max' : ', left to the car'));
+    cv.text(m.blocked ? 'Stop all is on' : rpmText + sportText, W / 2, bottom - 108, 16, m.blocked ? warn : t.dim, { align: 'center', font: 'label' });
     noteLine(cv, G, t, m, bottom);
-    buttonRow(cv, G, t, [['Max', act.icMax, on], ['OEM', act.icOem, !on]], bottom, 236, m.busy, 'la_ic');
+    buttonRow(cv, G, t, [['Max', act.icMax, on && !m.follow], ['OEM', act.icOem, !on && !m.follow], ['In Sport', act.icSport, !!m.follow]], bottom, 236, m.busy, 'la_ic');
     return cv;
 }
 

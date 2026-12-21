@@ -6,6 +6,12 @@
  *   MAX : the grille air flaps open, the charge air cooler's (intercooler's) electric coolant pump at its top
  *         speed, the electric fan at its top speed
  *   OEM : each of them handed back to the DME
+ *   IN SPORT : MAX by itself while the driving mode is Sport / Sport+ / Sport Individual (auto.js's reading of the
+ *         driving mode, as the Exhaust Flap's Drive mode), handed back in any other mode. Saved with the settings
+ *         (key intercoolSport, not shown in the menu), so it is still on after a restart; a press of Max or OEM
+ *         ends it. The same guards as a press of Max: its setting On, the engine running, never under Stop all.
+ *         It goes a moment after the mode changed (the exhaust flap's own command goes first: one request at a
+ *         time on the head unit's link), and a refusal is tried again no sooner than 10 s later.
  *
  * Only ever MORE cooling: nothing here can shut a flap, stop the fan or slow a pump, and the engine's own
  * cooling (thermostat / heat management valve, the turbo's coolant pump) is not touched.
@@ -35,7 +41,10 @@
  * battery's problem), and it hands back by itself when the engine stops; never under Stop all. The DME lets a
  * tester's command go after a while, so MAX is sent again every 15 s; when the app stops, the car takes over.
  */
+const { flapFor, modeName } = require('./auto');
 const HOLD_MS = 15000, READ_MS = 2000, MIN_RPM = 500, RPM_GRACE_MS = 4000, PROBE_MS = 1500;
+const SPORT_DELAY_MS = 1500, SPORT_RETRY_MS = 10000;    // In Sport: after a mode change; between tries that were refused
+const SPORT_KEY = 'intercoolSport';
 const u16 = (n) => [(n >> 8) & 0xFF, n & 0xFF];
 const did = (n) => [(n >> 8) & 0xFF, n & 0xFF];
 
@@ -73,9 +82,37 @@ class Intercool {
         this.link = null; this.plan = null; this.active = false; this.busy = false; this.blocked = false;
         this.state = {}; this.tried = {}; this.taken = []; this.back = {}; this.note = ''; this.noteType = '';
         this.lastSent = 0; this.lastRead = 0; this.ranAt = 0; this.turn = 0;
+        this.drive = null; this.modeAt = 0; this.lastTry = 0;        // In Sport: the driving mode (raw), since when, the last try
     }
 
     get enabled() { return this.settings.get('intercool') === 'on'; }
+    /** In Sport: MAX follows the driving mode. */
+    get follow() { return this.enabled && this.settings.get(SPORT_KEY) === 'on'; }
+    _follow(on) { if ((this.settings.get(SPORT_KEY) === 'on') !== on && this.settings.set) this.settings.set(SPORT_KEY, on ? 'on' : 'off'); }
+    /** true in a Sport mode, false in another, null while the driving mode is not known. */
+    sport() { const m = flapFor(this.drive); return m === null ? null : m === 'OPEN'; }
+
+    /** A button: 'MAX' | 'OEM' (by hand: the driving mode is no longer followed) or 'SPORT' (follow it). A promise. */
+    async press(which) {
+        if (!this.enabled) return;
+        if (which === 'SPORT') {
+            this._follow(true);
+            this.lastTry = 0; this.modeAt = 0;
+            const s = this.sport();
+            if (s && !this.active) return this.on();
+            if (s === false && (this.active || this.taken.length)) return this.off('not in Sport mode');
+            if (!this.active) this._say(s === null ? 'In Sport: waiting for the driving mode' : 'In Sport: goes to Max when the car is in Sport', '');
+            return;
+        }
+        this._follow(false);
+        return which === 'MAX' ? this.on() : this.off();
+    }
+
+    /** The driving mode changed (or arrived). Nothing is sent from here: tick() acts on it a moment later. */
+    driveMode(raw) {
+        if (String(raw) === String(this.drive)) return;
+        this.drive = raw; this.modeAt = this.now(); this.lastTry = 0;
+    }
 
     async start(link) { this.link = link; if (this.enabled) await this.probe(); }
 
@@ -174,8 +211,15 @@ class Intercool {
 
     /** Often (also while the app is not on screen): hold MAX, and hand back when the engine stops. A promise or null. */
     tick() {
-        if (!this.active || this.busy) return null;
+        if (this.busy) return null;
         const now = this.now(), rpm = this.rpm();
+        // In Sport: MAX when the car goes into a Sport mode (engine running), handed back when it leaves it
+        if (this.follow && !this.blocked && now - this.modeAt >= SPORT_DELAY_MS) {
+            const s = this.sport();
+            if (s === true && !this.active && rpm > MIN_RPM && now - this.lastTry >= SPORT_RETRY_MS) { this.lastTry = now; return this.on(); }
+            if (s === false && this.active) return this.off('left Sport mode');
+        }
+        if (!this.active) return null;
         if (rpm > MIN_RPM) this.ranAt = now;
         else if (now - this.ranAt > RPM_GRACE_MS) return this.off('engine stopped');
         if (now - this.lastSent >= HOLD_MS) return this._send();
@@ -204,6 +248,7 @@ class Intercool {
         const rpm = this.rpm();
         return {
             active: this.active, busy: this.busy, note: this.note, noteType: this.noteType, blocked: this.blocked,
+            follow: this.follow, sport: this.sport(), drive: this.drive == null || this.sport() === null ? '' : modeName(this.drive),
             running: rpm > MIN_RPM, rpm, minRpm: MIN_RPM, probed: !!this.plan,
             parts: GROUPS.map((g) => ({ name: g.name, has: this.plan ? this.plan[g.key].length > 0 : null, state: this.state[g.key] || '',
                 willTry: !!(this.plan && !this.plan[g.key].length && g.tryAll && !this.tried[g.key]) })),
@@ -212,4 +257,4 @@ class Intercool {
     }
 }
 
-module.exports = { Intercool, GROUPS, BACK, HOLD_MS, MIN_RPM, RPM_GRACE_MS };
+module.exports = { Intercool, GROUPS, BACK, HOLD_MS, MIN_RPM, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS };
