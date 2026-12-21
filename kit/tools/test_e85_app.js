@@ -916,6 +916,28 @@ const checks = [
         const x = await page(0);
         assert(has(x, '30.0 l of 59 l'), x.join(' | '));
     }],
+    ['a frame only when there is something new: a page that stands is not drawn again; a reading, a press and a message show in the very next frame', async () => {
+        await boot({ screen: true, file: FILE(0.2) }); visible = true;
+        await run(3);
+        // (draw() gives back the texts of the last frame DRAWN: the same list again means the loop drew nothing)
+        const frames = async (n) => { let drawn = 0, was = await draw(); for (let i = 0; i < n; i++) { wall += 16; const t = await draw(); if (t !== was) { drawn++; was = t; } } return drawn; };
+        const still = await frames(300);
+        assert(still <= 3, 'a standing page: ' + still + ' frames drawn of 300');
+        // the car's first reading: there in the next frame after the app has it
+        gauge(31, 23817); dme = 31.2; await run(3);
+        const t1 = await draw(); assert(has(t1, '31.2 l'), 'the level: ' + t1.join(' | '));
+        assert((await frames(100)) <= 2, 'and it stands again');
+        // a press draws at once, and the pressed button is lit for a moment: drawn meanwhile
+        const t2 = await press('tdn');
+        assert(has(t2, '25'), 'the target a step down: ' + t2.join(' | '));
+        assert((await frames(30)) >= 15, 'lit: drawn meanwhile');
+        await new Promise((r) => setTimeout(r, 650));
+        await draw();
+        assert((await frames(100)) <= 3, 'and it stands again');
+        // the other tab, standing
+        await page(1);
+        assert((await frames(300)) <= 3, 'Refuels stands');
+    }],
 ];
 
 (async () => {

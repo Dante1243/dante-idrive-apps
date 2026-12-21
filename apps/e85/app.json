@@ -2,7 +2,7 @@
   "id": "e85",
   "title": "E85 Blend",
   "description": "The ethanol content in your tank from the fills you book and the car's own tank level, and how many litres of E85 or 98 hit your target: a top-up or a full tank, step by step at the pump. Sees a fill of 3 litres or more by itself, with the app closed too, and asks what went in. Warns before your tune's safe limit, and tracks what fuel costs you",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "vendor": "dante",
   "mguHmi": ["ID7"],
   "requires": { "idrive7-renderd": "2.1.15" },

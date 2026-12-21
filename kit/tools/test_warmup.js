@@ -579,6 +579,66 @@ const checks = [
         assert.strictEqual(h.timer, null, 'stopped: no more polls');
         assert.strictEqual(h.temp(), 53, 'DA12 moved: the unit before the signal');
     }],
+    ['a frame only when there is something new: a page that stands is not drawn again, a new value shows in the very next frame, a bar still glides there, "Ready" still breathes', async () => {
+        gearC = null;
+        const I18N = require(path.join(KIT, 'i18n')), getLanguage = I18N.getLanguage; let lang = 'en';
+        I18N.getLanguage = () => lang;                             // (the head unit's language can change while the app runs)
+        try { await start(); } finally { I18N.getLanguage = getLanguage; }
+        // (render() gives back the texts of the last frame DRAWN: the same list again means the loop drew nothing)
+        const frames = async (n, each) => { let drawn = 0, last = await render(); for (let i = 0; i < n; i++) { mono += 16; wall += 16; if (each) each(i); const t = await render(); if (t !== last) { drawn++; last = t; } } return drawn; };
+        const cold = Object.assign({}, COLD, { rpm: 900 });
+        drive(cold, 20);
+        await frames(120);                                        // (the bars arrive)
+        // 4 s of an idling engine, its speed moving, the temperatures standing: the page stands
+        const still = await frames(250, (i) => { if (i % 6 === 0) { car.d = Object.assign({}, cold, { rpm: 900 + (i % 5) * 20 }); car.fn(car.d, wall); } });
+        assert(still <= 4000 / 400 + 2, 'a standing page: ' + still + ' frames drawn of 250');
+        assert(still >= 4000 / 500 - 1, '... but it is drawn now and then all the same (the renderer hides an app that goes quiet): ' + still);
+        // the oil a degree up: there in the next frame, and the bar glides to it (drawn every frame meanwhile), then it stands again
+        car.d = Object.assign({}, cold, { oil: 41 }); car.fn(car.d, wall);
+        mono += 16; wall += 16;
+        assert(has(await render(), '41'), 'the new value in the very next frame');
+        const glide = await frames(30, (i) => { if (i % 6 === 0) car.fn(car.d, wall); });
+        assert(glide === 30, 'the bar on its way: every frame drawn, ' + glide + ' of 30');
+        await frames(150, (i) => { if (i % 6 === 0) car.fn(car.d, wall); });
+        const after = await frames(100, (i) => { if (i % 6 === 0) car.fn(car.d, wall); });
+        assert(after <= 6, 'arrived: the page stands again (' + after + ' of 100)');
+        // a setting, and a temperature the car sends between two samples (no sample of its own): both at once
+        setting('tempUnit', 'f'); mono += 16; wall += 16;
+        assert(has(await render(), '106'), 'the unit changed: drawn at once');
+        setting('tempUnit', 'c');
+        car.d = Object.assign({}, car.d, { coolant: 47 }); mono += 16; wall += 16;
+        assert(has(await render(), '47'), 'a value that came with no sample');
+        // warm: "Ready" breathes, so most frames are drawn (not the ones in which its glow stands)
+        drive(Object.assign({}, GENTLE), 30);
+        const t = await render(); assert(has(t, 'Ready'), 'ready: ' + t.join(' | '));
+        const ready = await frames(200, (i) => { if (i % 6 === 0) car.fn(car.d, wall); });
+        assert(ready > 100 && ready < 200, 'Ready breathing: ' + ready + ' of 200');
+        // a static tab: Cold starts
+        await tab(4);
+        const coldTab = await frames(250, (i) => { if (i % 6 === 0) car.fn(car.d, wall); });
+        assert(coldTab <= 4000 / 400 + 2, 'Cold starts stands: ' + coldTab + ' of 250');
+        // the widget's picture is drawn (in software) only when it would come out different
+        const hash = (c) => require('crypto').createHash('sha1').update(Buffer.from(c.d.buffer, c.d.byteOffset, c.d.length)).digest('hex');
+        const a = widgetDraw({ spawnId: 1, big: true }), ha = hash(a);
+        let clears = 0; const { Canvas } = require(path.join(KIT, 'canvas')), clear = Canvas.prototype.clear;
+        Canvas.prototype.clear = function () { clears++; return clear.apply(this, arguments); };
+        try {
+            for (let i = 0; i < 20; i++) { mono += 250; wall += 250; car.fn(Object.assign({}, car.d, { rpm: 1500 + i }), wall); assert.strictEqual(hash(widgetDraw({ spawnId: 1, big: true })), ha); }
+            assert.strictEqual(clears, 0, 'the same picture: not drawn again');
+            car.d = Object.assign({}, car.d, { oil: car.d.oil + 3 }); car.fn(car.d, wall);
+            assert.notStrictEqual(hash(widgetDraw({ spawnId: 1, big: true })), ha, 'a new value: a new picture');
+            assert(clears >= 1);
+            // ... and so does all else the picture is drawn from
+            const redrawn = (what, fn) => { widgetDraw({ spawnId: 1, big: true }); clears = 0; fn(); widgetDraw({ spawnId: 1, big: true }); assert(clears >= 1, what + ': drawn again'); };
+            redrawn('the coolant', () => { car.d = Object.assign({}, car.d, { coolant: car.d.coolant - 7 }); });
+            redrawn('the gearbox oil', () => { gearC = 61; });
+            redrawn('the unit', () => setting('tempUnit', 'f'));
+            redrawn('the theme', () => setting('theme', 'm_red'));
+            redrawn('the size', () => setting('widgetFit', 'small'));
+            redrawn('what counts as warm', () => setting('warmOil', 100));
+            redrawn('the language', () => { lang = 'zh-CN'; });
+        } finally { Canvas.prototype.clear = clear; }
+    }],
 ];
 
 (async () => {

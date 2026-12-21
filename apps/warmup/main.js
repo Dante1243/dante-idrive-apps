@@ -64,6 +64,7 @@ const { DmeExhaust } = require('./dme_exhaust');
 const { TurboReport } = require('./turbo_report');
 const Cooling = require('./cooling');
 const { qrLogSheet } = require('./kit/qrlog');
+const { getLanguage } = require('./kit/i18n');
 const fs = require('fs');
 const path = require('path');
 const { SlotLab, parseStatus, snapshot, explain, hex } = require('./slot_lab');
@@ -142,6 +143,10 @@ mgu.run({
         const { ui, settings } = ctx;
         const bgd = ctx.background || await background(ctx), cs = bgd.cs, drives = bgd.drives;
         let page = 0, dview = 0, sel = 0, markSel = 0, armed = 0;
+        // what a frame is made of counts up when it changes, so a page that would come out the same is not drawn
+        // again (render): steps = the model took a step, histVer = the trends got a point, events = a setting, the
+        // layout, a button or the screen coming back
+        let steps = 0, histVer = 0, events = 0;
         // engine profile (diesel / petrol): the Auto redline and cold limit
         const engine = new Engine({ settings, dataDir: ctx.dataDir, log: ctx.log });
         // the Ready? tab's other checks: 12 V charge and range as Live Data reads them, the outside temperature
@@ -172,7 +177,7 @@ mgu.run({
                 w.then((r) => r && r.shutdown && r.shutdown()).catch(() => {});
             }
         }
-        if (ui.onVisible) ui.onVisible((name, on) => { if (name === 'MAIN') watchTyres(on); });
+        if (ui.onVisible) ui.onVisible((name, on) => { if (name === 'MAIN') { watchTyres(on); if (on) events++; } });
         if (!ui.isVisible || ui.isVisible('MAIN')) watchTyres(true);
         car.setRedline(engine.redline());
         engine.onChange(() => car.setRedline(engine.redline()));
@@ -299,7 +304,7 @@ mgu.run({
             // few samples loses no time (a second a step at most: a stalled clock never leaps). The demo replays
             // late steps with their own wall-clock times: there a step back counts as no time.
             const dt = d.demo ? (lastT ? G.clamp(t - lastT, 0, 250) / 1000 : 0) : (lastM ? G.clamp(m - lastM, 0, 1000) / 1000 : 0);
-            lastT = t; lastM = m;
+            lastT = t; lastM = m; steps++;
             let fresh = { cat: null, after: null };
             if (dme.want) dme.want(page === P.cool || page === P.cold);     // (Cold starts: the fuel in the oil)
             if (!d.demo) { dme.tick(G.isNum(d.rpm) && d.rpm > 300, m); fresh = dme.fresh(m); dmeX = dme.extra(m); } else dmeX = {};
@@ -325,6 +330,7 @@ mgu.run({
                 while (chist.length > 240) chist.shift();
                 while (hist.length > 240) hist.shift();
                 while (thist.length > 240) thist.shift();
+                histVer++;
             }
             // for checking it against a thermocouple, should anyone ever fit one
             if (G.isNum(turbo.Th) && m - lastLog > (settled ? 60000 : 5000)) {
@@ -345,7 +351,7 @@ mgu.run({
             clusterTick(d, m);
         }
         car.onSample((d, t) => { const m = mono(); lastRealM = m; step(d, t, m); },
-            () => { hist.length = 0; thist.length = 0; power.length = 0; turbo.reset(); if (badge) badge.setState('off'); });
+            () => { hist.length = 0; thist.length = 0; power.length = 0; histVer++; steps++; turbo.reset(); if (badge) badge.setState('off'); });
         // Parked with the engine off the car sends next to no samples, and the minutes after a stop are the ones the
         // bearing soaks in and the pump runs on in: without this the model, the DME reader and the screens stood
         // still there ("Turbo pump running on" for as long as nothing moved). So a clock, and every frame, carry on
@@ -393,7 +399,7 @@ mgu.run({
         function safeTimes(d) {
             const m = mono();
             if (m - safeAt < 2000) return;
-            safeAt = m;
+            safeAt = m; events++;
             const limit = settings.get('soakLimit');
             safeNow = turbo.secondsToSafe(limit);
             safeIdle = turbo.secondsToSafe(limit, { rpm: 750, torque: 20, speed: 0, coolant: d.coolant, oil: d.oil, ambient: d.ambient });
@@ -421,7 +427,15 @@ mgu.run({
         const limit = (oil) => limitFor(engine, settings, oil);
 
         /** deg C per minute over the last ~3 min (least squares) and the time it covers (ms). */
+        const rates = {};            // idx -> [histVer, the result]: worked out when the history gets a point, not for every frame
         function measured(idx) {
+            const c = rates[idx];
+            if (c && c[0] === histVer) return c[1];
+            const r = measure(idx);
+            rates[idx] = [histVer, r];
+            return r;
+        }
+        function measure(idx) {
             const last = hist.length ? hist[hist.length - 1][0] : 0;
             const pts = hist.filter((h) => G.isNum(h[idx]) && last - h[0] < 180000);
             if (pts.length < 4) return { rate: null, span: 0 };
@@ -429,6 +443,15 @@ mgu.run({
             let num = 0, den = 0;
             pts.forEach((p) => { num += (p[0] - mx) * (p[idx] - my); den += (p[0] - mx) * (p[0] - mx); });
             return { rate: den ? num / den * 60000 : null, span: pts[n - 1][0] - pts[0][0] };
+        }
+
+        const lines = {};            // name -> [key, points]: a trend's points, worked out when its history gets a point
+        function line(name, key, make) {
+            const c = lines[name];
+            if (c && c[0] === key) return c[1];
+            const pts = make();
+            lines[name] = [key, pts];
+            return pts;
         }
 
         /**
@@ -450,13 +473,22 @@ mgu.run({
         }
 
         /* ---------- drawing ---------- */
+        // The bar gauges glide to a new value (kit/gauges.js: a spring under the key 'seg|x|y', moved on in every
+        // frame it is drawn in). While one is on its way the page is drawn every frame, as it always was; so each
+        // bar notes itself as it is drawn (bar: its spring and what it shows), and the frames that are not drawn
+        // move the same springs on (glide, in pageSig): a bar starts its glide in the frame its value changes.
+        let bars = [];
+        const OF = { oil: (d) => d.oil, coolant: (d) => d.coolant, gearbox: (d) => gearT(d), housing: () => turbo.Th, downpipe: () => turbo.downpipe };
+        const bar = (x, y, of) => { bars.push(['seg|' + x + '|' + y, of]); };
+        const glide = (d) => bars.map((b) => G.smooth(b[0], T(b[1](d)))).join(',');
         /**
          * Temperature as a tach bar (Redline style), 0-150 deg C in 10 deg segments in the tach colours
          * (blue -> purple -> red at 120 deg C, solid red above); cold / warn / crit zones tint the
          * track, green mark where it counts as warm.
          */
-        function gauge(cv, t, y, h, val, label, warm) {
+        function gauge(cv, t, y, h, val, label, warm, of) {
             const st = F() ? 18 : 10;
+            bar(24, y, of);
             G.segBar(cv, t, 24, y, 880, h, {
                 label, value: T(val), unit: tU(), decimals: 0, min: T(0), max: T(150), step: st, scale: { every: st * 2.5 },
                 zones: [{ from: T(120), to: T(135), color: 'warn' }, { from: T(135), to: T(160), color: 'crit' }],
@@ -465,11 +497,12 @@ mgu.run({
         }
 
         /** The same in a lower panel (three of them with the gearbox): a thinner bar, smaller scale and number. */
-        function gaugeSmall(cv, t, y, h, val, label, warm) {
+        function gaugeSmall(cv, t, y, h, val, label, warm, of) {
             const p = G.panel(cv, t, 24, y, 880, h, label), st = F() ? 18 : 10, v = T(val);
             const uw = cv.textWidth(' ' + tU(), 22);
             cv.text(G.isNum(v) ? String(Math.round(v)) : '--', 880 - uw, y + 48, 48, G.isNum(v) ? t.text : t.dim, { align: 'right', font: 'num' });
             cv.text(' ' + tU(), 880, y + 48, 22, t.dim, { align: 'right' });
+            bar(48, y + 66, of);
             G.segBar(cv, t, 48, y + 66, 832, p.h - 66 - 44, {
                 panel: false, value: v, min: T(0), max: T(150), step: st, scale: { every: st * 2.5, size: 20, labelY: 40, tick: 8 },
                 zones: [{ from: T(120), to: T(135), color: 'warn' }, { from: T(135), to: T(160), color: 'crit' }],
@@ -540,10 +573,78 @@ mgu.run({
         /** Seconds as the status panel shows them. */
         const shortTime = (s) => (s >= 90 ? '~' + Math.round(s / 60) + ' min' : '~' + Math.max(5, Math.round(s / 5) * 5) + ' s');
 
-        function render() {
+        /** The Warm-up tab's status line and its colour (a theme colour's name, or 'go'). */
+        function warmState(d, gb, hasGb, warm, warmG, cooling) {
+            // ready: the oil warm, and the gearbox oil too where the car tells it
+            const gbCold = hasGb && gb < warmG, gbHot = hasGb && gb > GEAR_HOT;
+            const ready = G.isNum(d.oil) && d.oil >= warm && !gbCold;
+            const hot = G.isNum(d.oil) && d.oil > 125;
+            let st, col;
+            if (!G.isNum(d.oil)) { st = 'No oil temp'; col = 'dim'; }
+            else if (hot) { st = 'Oil hot - ease off'; col = 'crit'; }
+            else if (gbHot) { st = 'Gearbox hot - ease off'; col = 'crit'; }
+            else if (cooling) { st = 'Turbo cool-down'; col = 'warn'; }
+            else if (ready) { st = 'Ready'; col = 'go'; }
+            else if (d.oil >= warm && gbCold) { st = 'Gearbox warming up'; col = 'warn'; }
+            else if (d.oil >= warm - 20) { st = 'Warming up'; col = 'warn'; }
+            else { st = 'Cold'; col = 'cold'; }
+            // stopped, and the car says its electric pump is still cooling the turbo
+            if (!cooling && !hot && !gbHot && G.isNum(d.oil) && !turbo.running && pumpOn()) { st = 'Turbo pump running on'; col = 'cold'; }
+            return { st, col, ready };
+        }
+        /** The 'Ready' box breathes: its glow at this moment. */
+        const readyGlow = (now) => withAlpha(GO, 0.15 + 0.1 * Math.sin(now / 400));
+
+        /*
+         * A frame only when there is something new to show. The loop looks 60 times a second (the head unit's
+         * processor is a small one), and most of the time the page would come out exactly as it stands: the
+         * temperatures move a degree every few seconds. So everything the page on screen is drawn from is put in
+         * one line (pageSig), and the page is drawn again only when that line has changed: a new value shows in the
+         * very next frame, as before, and a picture that stands is not worked out again. null: the page moves by
+         * itself (a fan turning, a chart that runs with the clock) and is drawn every frame.
+         * Every value a page reads when it is drawn has to be in its line; what the model works out is covered by
+         * 'steps' (it changes only in step()), a setting, the layout and a pressed button by 'events'.
+         */
+        let shownSig = null, shownAt = -1e9, flashUntil = -1e9;
+        const flips = [];                // when a button pressed on the page changes back by itself (kit/gauges.js: its "Confirm" runs out after 5 s)
+        const IDLE_DRAW_MS = 400;        // a page that stands is drawn again this often all the same
+        const lowRpm = (d) => G.isNum(d.rpm) && d.rpm < 300, moving = (d) => G.isNum(d.speed) && d.speed > 10;      // (what eta() takes from them)
+        function pageSig(d, now) {
+            const base = page + '|' + events + '|' + (d.demo ? 1 : 0) + '|';
+            if (drives && page === P.drives) {
+                const real = drives.drives(), d0 = real[0];
+                return base + [dview, sel, markSel, !!armed && now - armed <= CONFIRM_MS, real.length, d0 ? JSON.stringify(d0) + drives.trace(d0.at).length : '', markList(d).length].join('|');
+            }
+            if (cs && page === P.cold) {
+                const st = cs.stats();
+                return base + [st.starts, st.cold, st.revved, st.since, oilFuel, (st.last || []).slice(0, 4).map((r) => r.at + ',' + r.oil + ',' + r.cold + ',' + r.revved).join(';')].join('|');
+            }
+            if (page === P.ready) {
+                if (soaked()) return null;                 // the cool-down's chart runs with the clock
+                return base + [d.oil, d.coolant, gearT(d), d.ambient, x.soc12, x.range, x.fuel, TYRES.map(([k]) => x.p[k] + '/' + x.pt[k]).join(','), lowRpm(d), moving(d), histVer].join('|');
+            }
+            if (page === P.turbo) {
+                // (the times to "safe" are worked out every 2 s where the page shows them: as it does itself when drawn)
+                if (!(G.isNum(turbo.Th) && !turbo.running) && soaked()) safeTimes(d);
+                return base + steps + '|' + dme.state + '|' + events + '|' + glide(d);
+            }
+            if (page === P.cool || page === P.cluster) return null;       // a fan and pumps turning; the cluster's slots, watched
+            const gb = gearT(d), cooling = soaked();
+            if (cooling) safeTimes(d);
+            const st = warmState(d, gb, G.isNum(gb), settings.get('warmOil'), settings.get('warmGearbox'), cooling).st;
+            return base + [d.oil, d.coolant, gb, limit(d.oil), engine.redline(), lowRpm(d), moving(d), cooling ? steps : '', turbo.running, pump.fault, pump.seen, histVer,
+                st === 'Ready' ? readyGlow(now)[3] : '', events, glide(d)].join('|');
+        }
+        /** The loop's frame: drawn only when the page has something new. */
+        const frame = () => render(true);
+        function render(ifNew) {
             quiet();
-            const t = ctx.theme(), d = car.data(), now = Date.now();
-            clusterTick(d, mono());
+            const t = ctx.theme(), d = car.data(), now = Date.now(), m = mono();
+            clusterTick(d, m);
+            while (flips.length && m >= flips[0]) { flips.shift(); events++; }
+            const sig = pageSig(d, now);
+            if (ifNew === true && sig !== null && sig === shownSig && m >= flashUntil && m - shownAt < IDLE_DRAW_MS) return null;
+            shownSig = sig; shownAt = m; bars = [];
             const cv = ctx.canvas(W, H).clear(t.bg);
             if (drives && page === P.drives) {
                 renderDrives(cv, t, d);
@@ -584,35 +685,22 @@ mgu.run({
                 // three gauges in the room of two: the room below the page in thirds, so the three bars are the same
                 // height (the last panel is stretched by all of it, so it gives two thirds back here)
                 const third = Math.round(room / 3);
-                gaugeSmall(cv, t, G.TOP, 144 + third, d.oil, 'Oil', warm);
-                gaugeSmall(cv, t, G.TOP + 161 + third, 144 + third, d.coolant, 'Coolant', warmC);
-                gaugeSmall(cv, t, G.TOP + 322 + 2 * third, 145 - 2 * third, gb, 'Gearbox oil', warmG);
+                gaugeSmall(cv, t, G.TOP, 144 + third, d.oil, 'Oil', warm, OF.oil);
+                gaugeSmall(cv, t, G.TOP + 161 + third, 144 + third, d.coolant, 'Coolant', warmC, OF.coolant);
+                gaugeSmall(cv, t, G.TOP + 322 + 2 * third, 145 - 2 * third, gb, 'Gearbox oil', warmG, OF.gearbox);
             } else {
-                gauge(cv, t, G.TOP, 225 + half, d.oil, 'Oil', warm);
-                gauge(cv, t, G.TOP + 242 + half, 225 - half, d.coolant, 'Coolant', warmC);
+                gauge(cv, t, G.TOP, 225 + half, d.oil, 'Oil', warm, OF.oil);
+                gauge(cv, t, G.TOP + 242 + half, 225 - half, d.coolant, 'Coolant', warmC, OF.coolant);
             }
 
             // ---- status panel
             const sp = G.panel(cv, t, 928, 44, 648, 468, null);
             const lim = limit(d.oil);
-            // ready: the oil warm, and the gearbox oil too where the car tells it
-            const gbCold = hasGb && gb < warmG, gbHot = hasGb && gb > GEAR_HOT;
-            const ready = G.isNum(d.oil) && d.oil >= warm && !gbCold;
-            const hot = G.isNum(d.oil) && d.oil > 125;
             const cooling = soaked();
-            let st, col;
-            if (!G.isNum(d.oil)) { st = 'No oil temp'; col = t.dim; }
-            else if (hot) { st = 'Oil hot - ease off'; col = t.crit; }
-            else if (gbHot) { st = 'Gearbox hot - ease off'; col = t.crit; }
-            else if (cooling) { st = 'Turbo cool-down'; col = t.warn; }
-            else if (ready) { st = 'Ready'; col = GO; }
-            else if (d.oil >= warm && gbCold) { st = 'Gearbox warming up'; col = t.warn; }
-            else if (d.oil >= warm - 20) { st = 'Warming up'; col = t.warn; }
-            else { st = 'Cold'; col = t.cold; }
-            // stopped, and the car says its electric pump is still cooling the turbo
-            if (!cooling && !hot && !gbHot && G.isNum(d.oil) && !turbo.running && pumpOn()) { st = 'Turbo pump running on'; col = t.cold; }
+            const ws = warmState(d, gb, hasGb, warm, warmG, cooling), st = ws.st, col = ws.col === 'go' ? GO : t[ws.col];
+            const ready = ws.ready;
             cv.roundRect(952, 70, 600, 60, 10, withAlpha(col, 0.22));
-            if (st === 'Ready') cv.roundRect(952, 70, 600, 60, 10, withAlpha(col, 0.15 + 0.1 * Math.sin(now / 400)));
+            if (st === 'Ready') cv.roundRect(952, 70, 600, 60, 10, readyGlow(now));
             cv.text(st, 1252, 114, st.length > 14 ? 30 : 38, col, { align: 'center', font: 'bold', spacing: 0.3 });
 
             if (cooling) {
@@ -675,7 +763,7 @@ mgu.run({
             cv.text(String(Math.round(T(warm))), gx + gw + 4, Y(warm) + 7, 20, GO);
             cv.fillRect(nowX, gy, 1, gh, withAlpha(t.tick, 0.5));       // "now"
             [[1, t.oil || t.accent, 'oil', warm, d.oil], [2, t.cold, 'coolant', warmC, d.coolant]].concat(hasGb ? [[5, GEAR_C, 'gearbox', warmG, gb]] : []).forEach(([i, c, key, target, cur]) => {
-                const pts = hist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx && p[0] <= nowX + 0.5);
+                const pts = line('warm' + i, histVer + '|' + gh, () => hist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx && p[0] <= nowX + 0.5));
                 if (pts.length > 1) cv.polyline(pts, 3, c);
                 // projection to the target, dashed
                 const e = eta(key, cur, target, d);
@@ -694,8 +782,9 @@ mgu.run({
         }
 
         /** Hot metal as a bar: 0-1000 deg C, the housing's limit in the warn and crit zones. */
-        function hotBar(cv, t, y, h, val, label) {
+        function hotBar(cv, t, y, h, val, label, of) {
             const st = F() ? 180 : 100;
+            bar(24, y, of);
             G.segBar(cv, t, 24, y, 880, h, {
                 label, value: T(val), unit: tU(), decimals: 0, min: T(0), max: T(1000), step: st, scale: { every: st * 2 },
                 zones: [{ from: T(750), to: T(900), color: 'warn' }, { from: T(900), to: T(1100), color: 'crit' }],
@@ -710,11 +799,11 @@ mgu.run({
             // the housing as a thermometer on its outside reads it; the hot spot inside (where the gas
             // turns into the volute) is what glows first under a pull
             const title = turbo.glowing ? 'Turbo housing: GLOWING' : 'Turbo housing (estimate)';
-            hotBar(cv, t, G.TOP, 225 + half, turbo.Th, title);
+            hotBar(cv, t, G.TOP, 225 + half, turbo.Th, title, OF.housing);
             if (G.isNum(turbo.Thot)) cv.text('inside: hottest wall ' + Math.round(T(turbo.Thot)) + tU() + ', turbine wheel ' + Math.round(T(turbo.Tw)) + tU(), 24 + 18 + cv.textWidth(title, 26) + 28, G.TOP + 42, 22, turbo.glowing || turbo.wheelHot ? t.warn : t.dim);
             // the downpipe holds the catalyst: the bar is its hottest part, the pipe or the brick
             const dpTitle = turbo.pipeGlowing ? 'Downpipe: GLOWING' : 'Downpipe + cat (estimate)';
-            hotBar(cv, t, G.TOP + 242 + half, 225 - half, turbo.downpipe, dpTitle);
+            hotBar(cv, t, G.TOP + 242 + half, 225 - half, turbo.downpipe, dpTitle, OF.downpipe);
             if (G.isNum(turbo.Tc)) {
                 const cat = G.isNum(turbo.catDme) ? 'catalyst ' + Math.round(T(turbo.catDme)) + tU() + ' (DME)' : 'catalyst ~' + Math.round(T(turbo.Tc)) + tU();
                 cv.text('pipe ' + Math.round(T(turbo.Tp)) + tU() + ', ' + cat, 24 + 18 + cv.textWidth(dpTitle, 26) + 28, G.TOP + 242 + half + 42, 22, t.dim);
@@ -776,7 +865,7 @@ mgu.run({
             cv.fillRect(gx + 300, gy - 20, 22, 4, t.oil || t.accent); cv.text('Housing', gx + 330, gy - 11, 20, t.dim, { font: 'bold' });
             cv.fillRect(gx + 450, gy - 20, 22, 4, t.cold); cv.text('Downpipe', gx + 480, gy - 11, 20, t.dim, { font: 'bold' });
             [[1, t.oil || t.accent], [2, t.cold]].forEach(([i, c]) => {
-                const pts = thist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx);
+                const pts = line('turbo' + i, histVer + '|' + gh, () => thist.filter((h) => G.isNum(h[i])).map((h) => [X(h[0]), Y(h[i])]).filter((p) => p[0] >= gx));
                 if (pts.length > 1) cv.polyline(pts, 3, c);
             });
             cv.fillRect(gx, gy + gh, gw, 1, withAlpha(t.tick, 0.5));
@@ -1022,7 +1111,7 @@ mgu.run({
          * lines and progress bar (it shows no picture at that size).
          */
         const WIDGET_FIT = { large: [0, 0, 0, 0], medium: [0.06, 0.04, 0.06, 0.02], small: [0.11, 0.09, 0.11, 0.05] };
-        const wcan = {}, wtext = {};
+        const wcan = {}, wtext = {}, wshown = {};
         /** The state in a word or two and its colour, as the page's status line decides it (no gearbox-only states). */
         function widgetState(t, d) {
             const warm = settings.get('warmOil');
@@ -1062,10 +1151,17 @@ mgu.run({
             if (inst) widgetCells(inst);
             const sw0 = ctx.spec.startWidget || {};
             const [w, h] = sw0.size || [384, 256], key = w + 'x' + h;
-            const cv = (wcan[key] = wcan[key] || new ScaledCanvas(w, h, sw0.scale || 1)).clear([0, 0, 0, 0]);
             const t = ctx.theme(), d = car.data(), warm = settings.get('warmOil'), st = widgetState(t, d);
+            const fit = settings.get('widgetFit'), gb = gearT(d), lim = limit(d.oil), ready = readyText(d);
+            // The picture is drawn in software, pixel by pixel: by far the costliest thing this app does, four times a
+            // second for as long as the widget is on the home screen. So only when it would come out different: all
+            // it is drawn from is in this line, and while the line stands the last picture is handed back as it is.
+            const sig = [settings.get('theme'), getLanguage(), fit, tU(), st[0], d.demo, d.oil, warm, ready, d.coolant, gb, lim].join('|');
+            if (wcan[key] && wshown[key] === sig) return wcan[key].canvas;
+            wshown[key] = sig;
+            const cv = (wcan[key] = wcan[key] || new ScaledCanvas(w, h, sw0.scale || 1)).clear([0, 0, 0, 0]);
             const safe = sw0.safe || [0.09, 0.1], sf = safe.length === 4 ? safe : [safe[0], safe[1], safe[0], safe[1]];
-            const f = WIDGET_FIT[settings.get('widgetFit')] || WIDGET_FIT.large;
+            const f = WIDGET_FIT[fit] || WIDGET_FIT.large;
             const x0 = Math.round(w * (sf[0] + f[0])), x1 = w - Math.round(w * (sf[2] + f[2]));
             const y0 = Math.round(h * (sf[1] + f[1])), y1 = h - Math.round(h * (sf[3] + f[3])), iw = x1 - x0;
             // the layout (314 x 168 at full size), scaled into the room and centred
@@ -1077,13 +1173,13 @@ mgu.run({
             const ky = Y(88), ov = G.isNum(d.oil) ? String(Math.round(T(d.oil))) : '--';
             const vw = cv.text(ov, x0, ky, F(66), G.isNum(d.oil) ? (d.oil >= warm ? GO : t.text) : t.dim, { font: 'num' });
             cv.text(tU() + ' Oil', x0 + F(8) + vw, ky, F(20), t.dim, { font: 'bold' });
-            cv.text(readyText(d), x1, ky, F(20), t.text, { font: 'bold', align: 'right' });
+            cv.text(ready, x1, ky, F(20), t.text, { font: 'bold', align: 'right' });
             // a bar from 20 deg C to warm, the warm mark at its end
             const by = ky + F(14), bh = F(10);
             cv.roundRect(x0, by, iw, bh, bh / 2, t.track);
             if (G.isNum(d.oil)) cv.roundRect(x0, by, Math.max(bh, iw * G.clamp((d.oil - 20) / Math.max(1, warm - 20), 0, 1)), bh, bh / 2, d.oil >= warm ? GO : st[1]);
             // bottom row: coolant, gearbox oil (where the car has it), safe rev limit
-            const yb = Y(168 - 26), gb = gearT(d), lim = limit(d.oil);
+            const yb = Y(168 - 26);
             const colm = (x, label, v, c, align) => {
                 cv.text(label, x, yb, F(13), t.dim, { font: 'bold', spacing: F(0.3), align });
                 cv.text(v, x, yb + F(24), F(21), c, { font: 'bold', align });
@@ -1192,7 +1288,13 @@ mgu.run({
         if (ctx.hideButton) ['BTN_TEST', 'BTN_KEEP'].forEach((b) => ctx.hideButton(b));
 
         // every screen refresh (60 fps) with the GPU renderer; 4 fps in software (PNG frames)
-        ctx.loop('MAIN', 4, render);
+        const loop = ctx.loop('MAIN', 4, frame);
+        const news = () => { events++; if (loop && loop.kick) loop.kick(); };
+        settings.onChange(news);
+        if (ctx.onLayout) ctx.onLayout(news);            // (it draws only on changes: a new layout is one)
+        // a button pressed on the page lights up for a moment, and one that asks to be pressed again says so and
+        // runs out by itself (kit/gauges.js): drawn at once, and every frame while it is lit
+        G.onConfirm(() => { const m = mono(); flashUntil = m + 300; flips.push(m + 5000); if (flips.length > 12) flips.shift(); news(); });
         render().then(() => ctx.log.info('first frame done')).catch((e) => ctx.log.warn('first render: ' + e));
     },
 });

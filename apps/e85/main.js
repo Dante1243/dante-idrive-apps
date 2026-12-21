@@ -808,9 +808,38 @@ mgu.run({
 
         /* ---------- frame ---------- */
         let page = 0;
-        function render() {
-            const t = ctx.theme(), now = Date.now(), r = read(now);
+        /*
+         * A frame only when there is something new to show. The loop looks 60 times a second, and these pages
+         * stand still between a press, a new reading from the car and a message running out: the head unit's
+         * processor is a small one, and working the same picture out again 60 times a second is what made it
+         * struggle. So all a page is drawn from is put in one line (pageSig), and it is drawn again when that line
+         * has changed: a press or a new reading shows in the very next frame, as before.
+         * (Two things turn with the clock alone, a fill a month old leaving the 30-day sum and a waiting fill
+         * counting as left behind: those show at the next look, IDLE_DRAW_MS at most.)
+         */
+        let events = 0, shownSig = null, drawnAt = -1e12, flashUntil = -1e12;
+        const flips = [];                // when a button pressed on the page changes back by itself (kit/gauges.js: its "Confirm" runs out after 5 s)
+        const IDLE_DRAW_MS = 400;        // a page that stands is drawn again this often all the same
+        // (a steady clock: the head unit sets its own after the start, by hours)
+        const mono = () => { const h = process.hrtime(); return h[0] * 1000 + h[1] / 1e6; };
+        function pageSig(now, r) {
+            const b = r.s.book, w = real.watch, g = w.g, ig = r.ignored;
+            return [events, setup, setupE, page, poured, logFuel, logL, pick, fixE, sizeOffer ? sizeOffer.v + sizeOffer.why : '',
+                msg !== null && now < msgUntil && now >= msgAt ? msg + (msgCrit ? '!' : '') : '',
+                r.demo, r.v, r.raw, r.src, r.settled, r.km, r.fresh, r.booked, r.dme, r.kombi, ig ? ig.v + '/' + ig.src + '/' + ig.held : '',
+                b.e, b.known, b.log.length, b.fill ? JSON.stringify(b.fill) : '', b.track ? JSON.stringify(b.track) : '',
+                JSON.stringify(w), g ? g.v + '/' + g.km : '', w.held, real.book.e, real.book.known,
+                JSON.stringify(prices)].join('|');
+        }
+        /** The loop's frame: drawn only when the page has something new. */
+        const frame = () => render(true);
+        function render(ifNew) {
+            const t = ctx.theme(), now = Date.now(), r = read(now), m = mono();
             shownAt = now;
+            while (flips.length && m >= flips[0]) { flips.shift(); events++; }
+            const sig = pageSig(now, r);
+            if (ifNew === true && sig === shownSig && m >= flashUntil && m - drawnAt < IDLE_DRAW_MS) return null;
+            shownSig = sig; drawnAt = m;
             const cv = ctx.canvas(W, H).clear(t.bg);
             if (setup !== null) drawSetup(cv, t, r);
             else if (page === 0) { drawTank(cv, t, r); drawTarget(cv, t, r); drawPump(cv, t, r); } else { drawLog(cv, t, r); drawHistory(cv, t, r); }
@@ -853,7 +882,13 @@ mgu.run({
             if (real.closed) { real.closed = false; poured = null; say('The fill left open was closed. What it booked stays'); }
             trackTick(now); sizeTick(now);
         }, 500);
-        ctx.loop('MAIN', 4, render);
+        const loop = ctx.loop('MAIN', 4, frame);
+        const news = () => { events++; if (loop && loop.kick) loop.kick(); };
+        if (ctx.onLayout) ctx.onLayout(news);            // (it draws only on changes: a new layout is one)
+        if (ui.onVisible) ui.onVisible((name, on) => { if (name === 'MAIN' && on) news(); });
+        // a button pressed on the page lights up for a moment, and one that asks to be pressed again says so and
+        // runs out by itself (kit/gauges.js): drawn at once, and every frame while it is lit
+        G.onConfirm(() => { const m = mono(); flashUntil = m + 300; flips.push(m + 5000); if (flips.length > 12) flips.shift(); news(); });
         render().then(() => log.info('first frame done')).catch((e) => log.warn('first render: ' + e));
     },
 });
