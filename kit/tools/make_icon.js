@@ -107,6 +107,16 @@ if (glyph === 'gauge') {
         c.triangle([[ex + tx * 15, ey + ty * 15], [ex + nx * 11 - tx * 2, ey + ny * 11 - ty * 2], [ex - nx * 11 - tx * 2, ey - ny * 11 - ty * 2]], MID);
     }
     c.roundRect(38, 112, 68, 8, 4, LIT);
+} else if (glyph === 'cooling') {
+    // Cooling, flat and filled as Car History's clock and E85 Blend's pump, in their white and red: a fan seen
+    // face-on (a ring with a lit side, five swept blades, a red hub) over the same base bar
+    const BODY = '#c9ced6', LIT = '#ffffff', MID = '#e1001a';
+    const cx = 70, cy = 62, r = 46;
+    c.arc(cx, cy, r - 8, r, 0, 360, BODY);
+    c.arc(cx, cy, r - 8, r, 5, 150, LIT);
+    for (let i = 0; i < 5; i++) { const a = 18 + i * 72; c.arc(cx, cy, 13, r - 13, a, a + 40, LIT); }
+    c.circle(cx, cy, 10, MID);
+    c.roundRect(36, 118, 68, 8, 4, LIT);
 } else if (glyph === 'wrench') {
     // wrench (service) + oil drop
     c.line(36, 104, 86, 54, 14, W);

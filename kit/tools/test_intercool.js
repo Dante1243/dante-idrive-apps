@@ -1,9 +1,11 @@
 'use strict';
-/* apps/live_adjustments/intercool.js (this fork): flaps open, the charge air cooler's pump and the fan at their top
- * speed, only more cooling, only what the DME has, only with the engine running, handed back when it stops. */
+/* intercool.js (this fork): flaps open, the charge air cooler's pump and the fan at their top speed, only more cooling,
+ * only what the DME has, only with the engine running, handed back when it stops. Engine Config's
+ * (apps/live_adjustments), or with INTERCOOL_APP=cooling the Cooling app's copy of it (test_cooling_app.js runs that). */
 const assert = require('assert');
 const path = require('path');
-const { Intercool, READS, HOLD_MS, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS, SOFT_RETRY_MS, SOFT_RUNS, HOLD_PROBE_MS } = require(path.join(__dirname, '..', '..', 'apps', 'live_adjustments', 'intercool.js'));
+const { Intercool, READS, HOLD_MS, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS, SOFT_RETRY_MS, SOFT_RUNS, HOLD_PROBE_MS } = require(path.join(__dirname, '..', '..', 'apps', process.env.INTERCOOL_APP || 'live_adjustments', 'intercool.js'));
+const APPDIR = process.env.INTERCOOL_APP || 'live_adjustments';
 
 const hx = (a) => a.map((x) => (x < 16 ? '0' : '') + x.toString(16).toUpperCase()).join('');
 function rig(has, refuse) {
@@ -248,6 +250,7 @@ const checks = [
         assert(f.sent.indexOf('2F6118032710') >= 0); assert.strictEqual(f.ic.view().parts[2].state, 'accepted');
     }],
     ['the app\'s link (diaglink.js) lets one request out at a time, and one that fails does not hold up the next', async () => {
+        if (APPDIR !== 'live_adjustments') return;                // (the Cooling app's link is link.js: test_cooling_app.js)
         const Module = require('module'), load = Module._load;
         let out = 0, most = 0; const order = [];
         class Diag {
@@ -400,7 +403,7 @@ const checks = [
         const Module = require('module'), load = Module._load;
         Module._load = function (req, parent, isMain) { return load.call(this, /^\.\/kit\//.test(req) ? path.join(__dirname, '..', 'runtime', req.slice(6)) : req, parent, isMain); };
         let UI = null;
-        try { UI = require(path.join(__dirname, '..', '..', 'apps', 'live_adjustments', 'ui.js')); } finally { Module._load = load; }
+        try { UI = require(path.join(__dirname, '..', '..', 'apps', APPDIR, 'ui.js')); } finally { Module._load = load; }
         const btn = [];
         const cv = new Proxy({ own: true, extra: 0 }, { get: (o, k) => (k in o ? o[k] : () => {}) });
         const G = new Proxy({ TOP: 60, BOTTOM: 500, MARGIN: 12, pageBottom: () => 500, withAlpha: (c) => c, nameCase: (s) => s, isNum: (v) => typeof v === 'number',

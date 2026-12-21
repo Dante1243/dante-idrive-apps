@@ -69,6 +69,7 @@ jobs:
       - run: node kit/tools/test_turbo_report.js
       - run: node kit/tools/test_cooling.js
       - run: node kit/tools/test_intercool.js
+      - run: node kit/tools/test_cooling_app.js
       - run: node kit/tools/test_car_history.js
       - run: node kit/tools/test_cluster_render.js
       - run: node kit/tools/test_slot_lab.js
@@ -167,6 +168,8 @@ jobs:
       - run: node kit/tools/test_signals_poll.js
       - run: node kit/tools/test_redline_dmegear.js
       - run: node kit/tools/test_redline_hud.js
+      - run: node kit/tools/test_intercool.js
+      - run: node kit/tools/test_cooling_app.js
       - run: node kit/tools/test_hud_claim.js
       - run: node kit/tools/test_redline_running.js
       - run: node kit/tools/test_redline_navlog.js
