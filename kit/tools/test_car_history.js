@@ -144,8 +144,10 @@ const checks = [
         assert.strictEqual(find(h, 'Time in protection').v, '17 min'); assert.strictEqual(find(h, 'Phases counted').v, '55');
         assert.strictEqual(find(h, '... by length class 1 / 2 / 3').v, '40 / 12 / 3'); assert.strictEqual(find(h, 'Counted over').v, '61,000 km');
         assert.strictEqual(find(h, 'Distance left, by fuel used').v, '9,000 km'); assert.strictEqual(find(h, 'Valve lift position faults').v, '0');
+        assert.strictEqual(panel(h, 'Engine', 'Wear').rows.filter((r) => r.l === 'Time in protection').length, 1, 'under Wear, on a car that has it');
         const none = History.build({}, {});
-        ['Charging record', 'Battery days', 'Component protection record', 'Temperature record', 'Readings answered'].forEach((l) => assert.strictEqual(find(none, l).v, '--', l));
+        assert(!find(none, 'Time in protection') && !find(none, 'Extra fuel to keep hot parts safe'), 'no empty panel for a record the car does not have');
+        ['Charging record', 'Battery days', 'Temperature record', 'Readings answered'].forEach((l) => assert.strictEqual(find(none, l).v, '--', l));
         // which readings a car left unanswered
         const part = History.build(vals({ '40A3': SAMPLE['40A3'] }), { ids: ['40A3', '4B10', '583D'] });
         assert.strictEqual(find(part, 'Readings answered').v, '1 of 3'); assert(find(part, 'Not answered on this car:') && find(part, '4B10  583D'));
@@ -186,6 +188,24 @@ const checks = [
         assert(!h.notes.some((n) => /Sport mode/.test(n.t)), '212 km is no life');
         assert(!h.notes.some((n) => /misfires/.test(n.t)));
         assert.strictEqual(find(h, 'Cylinders').v, '4');
+    }],
+    ['what a second reading of that car showed: modes as shares of all the distance counted, start-stop stops kept as shares, no top speed figure', () => {
+        const s = Object.assign({}, SAMPLE, { '4095': [8.4, 598, 65.535, 0, 65.535, 0, 9.4, 212, 1.28, 15120], '40BD': [25, 13, 10, 10, 10, 10, 15, 7] });
+        s['4160'] = [0, 0, 0, 0, 291, 2090, 251, 3, 1, 0, 3, 0, 0, 0, 0, 0, 0, 10, 20, 30, 40, 50, 60, 70, 80];
+        s['4048'] = SAMPLE['4048'].slice(); s['4048'][17] = 43683;
+        const h = History.build(vals(s), {});
+        assert.strictEqual(find(h, 'Sport').v, '212 km  35 %  9.4 l/100');
+        assert.strictEqual(find(h, 'In no mode of these (worked out)').v, '386 km  65 %');
+        assert(find(h, 'Counted over the last 598 km, not the car\'s life'));
+        assert.strictEqual(panel(h, 'Use', 'Driving modes').rows[0].bar.length, 4, 'the rest has its part of the bar');
+        assert(!h.notes.some((n) => /Sport mode/.test(n.t)), '35 % is not most of it');
+        assert.strictEqual(find(h, 'Start-stop stops, by how long').v, '', 'shares of 100 are not a count');
+        assert.strictEqual(said(leg(h, 'Use', 'Fan and start-stop', 1))[0], '<1 s 25 %');
+        assert.strictEqual(find(h, 'Radiator fan, time by drive band').v, '2,639 h');
+        assert.strictEqual(find(h, 'Its band thresholds, drive %').v, '10 20 30 40 50 60 70 80');
+        assert.deepStrictEqual(said(leg(h, 'Use', 'Fan and start-stop', 0)).slice(0, 2), ['5 11 %', '6 79 %']);
+        assert(!h.lines.some((l) => /43,683|Top speed/.test(l)));
+        assert.deepStrictEqual(h.pages.filter((p) => p.name === 'More')[0].panels.map((pn) => pn.title), ['Engine unit', 'Readings']);
     }],
     ['since the reading before: what was driven, and above all whether the knock counter moved', () => {
         const s = Object.assign({}, SAMPLE, { '4B14': [5] });

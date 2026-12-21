@@ -208,7 +208,7 @@ function build(vals, x) {
         const bySpeed = secs > 0 ? histo(['Speed class 1', '2', '3', '4'], [0, 1, 2, 3].map(bs), ['cold', 'go', 'warn', 'crit']) : null;
         if (bySpeed) bySpeed.forEach((r) => prot.push(r));
         if (bs(32) !== null) prot.push(row('Counted over', km(bs(32))));
-    } else prot.push(row('Component protection record', '--'));
+    }
 
     const cat = g('5768'), plugLeft = has('4163') ? g('4163', 1) : g('5489') || null, plugKm = g('4163', 2);
     const wear = [];
@@ -234,6 +234,7 @@ function build(vals, x) {
         wear.push(row('Filter regenerations (by itself / forced)', count(g('4119', 0)) + ' / ' + count(g('4119', 2))));
     }
     if (g('59D1') > 0) wear.push(row('Clutch speed maximum, as stored', sep(g('59D1')) + ' rpm'));
+    prot.forEach((r) => wear.push(r));
     if (!wear.length) wear.push(row('Wear figures', '--'));
     if (cat >= 0.5) note('The catalyst is reckoned ' + pct(cat * 100, 0) + ' aged');
     if (plugLeft !== null && plugLeft < 5000) note('Spark plugs: ' + km(Math.max(0, plugLeft)) + ' left by the unit\'s reckoning');
@@ -241,17 +242,21 @@ function build(vals, x) {
     /* ---- use ---- */
     const dist = { eco: g('4095', 3), comfort: g('4095', 5), sport: g('4095', 7) };
     const sumD = [dist.eco, dist.comfort, dist.sport].every(isNum) ? dist.eco + dist.comfort + dist.sport : null;
+    // (a first car: 598 km counted, 212 of them in Sport and none in the other two: the rest is in a mode the unit
+    // does not count apart)
+    const allD = g('4095', 1), whole = sumD === null ? null : Math.max(sumD, allD || 0), other = whole !== null && whole - sumD >= 1 ? whole - sumD : 0;
     const modes = [];
-    if (sumD > 0) modes.push({ bar: [{ p: dist.eco, c: 'go' }, { p: dist.comfort, c: 'cold' }, { p: dist.sport, c: 'crit' }] });
-    const modeRow = (l, d, i) => row(l, d === null ? '--' : km(d) + (sumD > 0 ? '  ' + pct(d * 100 / sumD, 0) : '') + (d > 0 && g('4095', i) !== null ? '  ' + g('4095', i).toFixed(1) + ' l/100' : ''));
+    if (whole > 0) modes.push({ bar: [{ p: dist.eco, c: 'go' }, { p: dist.comfort, c: 'cold' }, { p: dist.sport, c: 'crit' }, { p: other, c: 'dim' }] });
+    const modeRow = (l, d, i) => row(l, d === null ? '--' : km(d) + (whole > 0 ? '  ' + pct(d * 100 / whole, 0) : '') + (d > 0 && g('4095', i) !== null ? '  ' + g('4095', i).toFixed(1) + ' l/100' : ''));
     if (has('4095')) {
         modes.push(modeRow('Eco Pro', dist.eco, 2), modeRow('Comfort', dist.comfort, 4), modeRow('Sport', dist.sport, 6));
-        if (g('4095', 1) !== null) modes.push(row('Distance counted', km(g('4095', 1))));
+        if (other > 0) modes.push(row('In no mode of these (worked out)', km(other) + '  ' + pct(other * 100 / whole, 0)));
+        if (allD !== null) modes.push(row('Distance counted', km(allD)));
         if (g('4095', 0) !== null) modes.push(row('Average over all of it', g('4095', 0).toFixed(1) + ' l/100 km'));
         if (g('4095', 9) !== null) modes.push(row('Time idling', span(g('4095', 9))));
         if (g('4095', 8) !== null) modes.push(row('Fuel while idling', g('4095', 8).toFixed(2) + ' l/h'));
-        modes.push(row(RECENT, ''));
-        if (sumD >= 500 && dist.sport / sumD > 0.5) note('Sport mode for ' + pct(dist.sport * 100 / sumD, 0) + ' of the last ' + km(sumD) + ' counted');
+        modes.push(row(allD > 0 ? 'Counted over the last ' + km(allD) + ', not the car\'s life' : RECENT, ''));
+        if (whole >= 500 && dist.sport / whole > 0.5) note('Sport mode for ' + pct(dist.sport * 100 / whole, 0) + ' of the last ' + km(whole) + ' counted');
     } else modes.push(row('Driving modes', '--'));
     const COOL = ['cold', 'go', 'go', 'warn', 'crit'];
     const outT = share(['4AFA', '4AFB', '4AFC', '4AFD', '4AFE']), gbT = share(['4AF5', '4AF6', '4AF7', '4AF8', '4AF9']);
@@ -335,12 +340,14 @@ function build(vals, x) {
     const FANC = ['cold', 'cold2', 'go', 'go2', 'go', 'warn', 'warn2', 'warn', 'hot', 'hot2', 'crit', 'crit2'];
     if (fanSum > 0) {
         fan.push({ bar: fanH.map((h, i) => ({ p: h, c: FANC[i] })) });
-        fan.unshift(row('Radiator fan, time by speed band (1 lowest)', sep(fanSum) + ' h'));
+        fan.unshift(row('Radiator fan, time by drive band', sep(fanSum) + ' h'));
         fan.push(legend(['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'], fanH.map((h) => h * 100 / fanSum), FANC, (v) => pct(v), null, true));
+        const thr = [17, 18, 19, 20, 21, 22, 23, 24].map((i) => g('4160', i));
+        if (thr.every(isNum) && thr.some((v) => v > 0)) fan.push(row('Its band thresholds, drive %', thr.map((v) => Math.round(v)).join(' ')));
     } else fan.push(row('Fan record', '--'));
     // start-stop: how long the engine stood at each stop
     const stops = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => g('40BD', i)), hs = histo(['<1 s', '1-5 s', '5-10 s', '10-15 s', '15-20 s', '20-30 s', '30-60 s', '>60 s'], stops, ['cold', 'cold2', 'go', 'go2', 'warn', 'warn2', 'hot', 'crit']);
-    if (hs) { fan.push(row('Start-stop stops, by how long', count(stops.reduce((a, b) => a + b, 0)))); hs.forEach((r) => fan.push(r)); }
+    if (hs) { const nStops = stops.reduce((a, b) => a + b, 0); fan.push(row('Start-stop stops, by how long', nStops >= 99 && nStops <= 101 ? '' : count(nStops))); hs.forEach((r) => fan.push(r)); }
     const drive = [];
     if (g('58A7') !== null) drive.push(row('Stood before this start', span(g('58A7') * 60)));
     if (g('5882') !== null && g('5882') > -50 && g('5882') < 200) drive.push(row('Engine temperature at this start', Math.round(g('5882')) + '\u00B0C'));
@@ -353,7 +360,6 @@ function build(vals, x) {
     if (has('4048')) {
         unit.push(row('Software checks (1 to 5)', [3, 6, 9, 12, 15].map((i) => (g('4048', i) === null ? '-' : g('4048', i))).join(' ')));
         unit.push(row('Power class codings', count(g('4048', 16))));
-        if (g('4048', 17) !== null) unit.push(row('Top speed setting, as coded', count(g('4048', 17))));
     }
     if (g('4AEA') !== null) unit.push(row('Restarts of the unit counted', count(g('4AEA'))));
     if (g('4502') !== null) unit.push(row('Cylinders', count(g('4502'))));
@@ -370,11 +376,11 @@ function build(vals, x) {
     if (!notes.length) notes.push({ t: 'Nothing stands out in what the engine unit keeps', c: 'go' });
     const pages = [
         { name: 'Summary', panels: [{ title: 'This car', rows: car }, { title: 'Last days, and since last time', rows: last }, { title: 'Worth a look', rows: notes.map((n) => ({ note: n.t, c: n.c })) }] },
-        { name: 'Engine', panels: [{ title: 'Temperatures', rows: oil }, { title: 'Combustion', rows: comb }, { title: 'Component protection', rows: prot }] },
+        { name: 'Engine', panels: [{ title: 'Temperatures', rows: oil }, { title: 'Combustion', rows: comb }, { title: 'Wear', rows: wear }] },
         { name: 'Use', panels: [{ title: 'Driving modes', rows: modes }, { title: 'Outside and gearbox oil', rows: outside }, { title: 'Fan and start-stop', rows: fan }] },
-        { name: 'Service', panels: [{ title: 'Engine oil', rows: oilRows }, { title: 'Wear', rows: wear }, { title: 'Starts', rows: drive }] },
+        { name: 'Service', panels: [{ title: 'Engine oil', rows: oilRows }, { title: 'Starts', rows: drive }, { title: 'Remote start', rows: remote }] },
         { name: 'Battery', panels: [{ title: 'Battery', rows: batt }, { title: 'Charging', rows: charge }, { title: 'Last days', rows: bdays }] },
-        { name: 'More', panels: [{ title: 'Remote start', rows: remote }, { title: 'Engine unit', rows: unit }, { title: 'Readings', rows: quiet }] },
+        { name: 'More', panels: [{ title: 'Engine unit', rows: unit }, { title: 'Readings', rows: quiet }] },
     ];
 
     // the QR report: the same, as text (the VIN's last seven only: the report leaves the car)
