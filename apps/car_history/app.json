@@ -1,8 +1,8 @@
 {
   "id": "car_history",
   "title": "Car History",
-  "description": "What the engine unit keeps about the car's life, read only: the odometer as the cluster and the engine unit have it, engine hours and a worked-out average speed, starts, the last five days' kilometres, how hot the oil and gearbox oil have run, super-knock and misfire counters, catalyst ageing, spark plugs, fuel in the oil, distance and consumption by driving mode, the oil's and the battery's record, remote start's hours, what stands out in plain words, and the whole reading as a QR code for a phone. For the Bosch DME8 / MG1 engine units (B38, B48, B58).",
-  "version": "1.0.1",
+  "description": "What the engine unit keeps about the car's life, read only: the odometer as the cluster and the engine unit have it, engine hours and a worked-out average speed, starts, the last five days' kilometres, how hot the oil and gearbox oil have run, super-knock and misfire counters, catalyst ageing, spark plugs, fuel in the oil, distance and consumption by driving mode, the oil's and the battery's record, remote start's hours, the radiator fan's hours by speed band, the highest engine and intake air temperatures on record, component protection (extra fuel to keep hot parts safe), a battery page (health, capacity, cycles, voltage and temperature while charging, the last days' charge balance), start-stop stops by length, shares by band as one bar with each band and its share on a line, what stands out in plain words, what changed since the reading before (above all whether the super-knock counter moved), every reply as raw bytes, and the whole reading as a QR code for a phone. For the Bosch DME8 / MG1 engine units (B38, B48, B58).",
+  "version": "1.1.0",
   "vendor": "dante",
   "mguHmi": ["ID7"],
   "requires": { "idrive7-renderd": "2.1.15" },
