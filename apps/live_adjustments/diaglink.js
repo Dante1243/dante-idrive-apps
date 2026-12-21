@@ -51,6 +51,16 @@ class DiagLink {
 
     async init() {
         this.diag = await new Diag(this.signals, this.log).init();
+        // one request at a time from this app (this fork): the head unit's transport turns a second one away while
+        // one is out, and the flap's hold, the Intercooler's hold and reads, the tune and xDrive all share this link
+        const physical = this.diag.physical.bind(this.diag);
+        let last = Promise.resolve();
+        this.diag.physical = function () {
+            const args = arguments;
+            const run = last.then(() => physical.apply(null, args));
+            last = run.then(() => {}, () => {});
+            return run;
+        };
         this.available = !!this.diag.available;
         this.diag.on('available', (on) => {
             this.available = !!on;

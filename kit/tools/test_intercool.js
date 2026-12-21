@@ -3,15 +3,20 @@
  * speed, only more cooling, only what the DME has, only with the engine running, handed back when it stops. */
 const assert = require('assert');
 const path = require('path');
-const { Intercool, HOLD_MS, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS } = require(path.join(__dirname, '..', '..', 'apps', 'live_adjustments', 'intercool.js'));
+const { Intercool, HOLD_MS, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS, SOFT_RETRY_MS } = require(path.join(__dirname, '..', '..', 'apps', 'live_adjustments', 'intercool.js'));
 
 const hx = (a) => a.map((x) => (x < 16 ? '0' : '') + x.toString(16).toUpperCase()).join('');
 function rig(has, refuse) {
     const r = { sent: [], reads: [], clock: 100000, rpm: 800, set: { intercool: 'on' } };
     r.link = {
         available: true,
-        readDid(d) { r.reads.push(hx(d)); return Promise.resolve(has.indexOf(hx(d)) >= 0 ? { ok: true, data: [0x00, 0x50] } : { ok: false, reason: 'requestOutOfRange' }); },
-        sendToDme(sid, data) { const s = hx([sid].concat(data)); r.sent.push(s); return Promise.resolve((refuse || []).indexOf(s.slice(2, 6)) >= 0 ? { ok: false, reason: 'conditionsNotCorrect' } : { ok: true }); },
+        // (a read the unit does not have: its own refusal, 7F 22 31; r.dead: the link busy, no answer at all)
+        readDid(d) { r.reads.push(hx(d)); return Promise.resolve(r.dead ? { ok: false, nrc: null, reason: 'timeout' } : has.indexOf(hx(d)) >= 0 ? { ok: true, data: [0x00, 0x50] } : { ok: false, nrc: 0x31, reason: 'requestOutOfRange' }); },
+        sendToDme(sid, data) {
+            const s = hx([sid].concat(data)); r.sent.push(s);
+            if (r.dead || (r.deaf || []).indexOf(s.slice(2, 6)) >= 0) return Promise.resolve({ ok: false, reason: 'timeout' });
+            return Promise.resolve((refuse || []).indexOf(s.slice(2, 6)) >= 0 ? { ok: false, nrc: 0x22, reason: 'conditionsNotCorrect' } : { ok: true });
+        },
     };
     r.ic = new Intercool({ settings: { get: (k) => r.set[k], set: (k, v) => { r.set[k] = v; } }, log: { info() {}, error() {} } }, { rpm: () => r.rpm, now: () => r.clock });
     return r;
@@ -169,6 +174,100 @@ const checks = [
         await u.ic.start(u.link); u.ic.driveMode(1); await u.ic.press('SPORT'); u.sent.length = 0;
         u.ic.driveMode(0); u.clock += HOLD_MS - 2000; assert.strictEqual(u.ic.tick(), null, 'not handed back on a mode that says nothing');
         assert(u.ic.view().active && u.ic.view().sport === null);
+    }],
+    ['a busy link is not "not on this car": a read with no answer is looked for again, and what was found stays found', async () => {
+        const MAX = ['2F610C030064', '2F6106031DC3', '2F61090300FF'];
+        // the link dead at start-up: nothing known, nothing sent, and said so
+        const r = rig(['630C', '6306', '6309']); r.dead = true;
+        await r.ic.start(r.link);
+        assert(r.ic.view().parts.every((p) => p.open && p.has === null), 'open, not "not on this car"');
+        await r.ic.on(); assert.deepStrictEqual(r.sent, []); assert(/did not answer/.test(r.ic.view().note));
+        r.dead = false; await r.ic.on();
+        assert.deepStrictEqual(r.sent, MAX, 'looked for again on the next press');
+        // found, then the link wigs out and the app looks again (the link went and came back): still found
+        r.sent.length = 0; await r.ic.off(); r.sent.length = 0;
+        r.dead = true; await r.ic.refresh(); await r.ic.probe();
+        assert(r.ic.view().parts.every((p) => p.has === true), 'what was found stays found');
+        r.dead = false; await r.ic.on(); assert.deepStrictEqual(r.sent, MAX);
+        // one part's read gets no answer: the others go, and that part is looked for again at the next send
+        const p = rig(['6306', '6309']);
+        await p.ic.start(p.link);
+        assert.strictEqual(p.ic.view().parts[0].has, false, 'refused by the unit itself: not on this car');
+        const q = rig(['630C', '6306', '6309']); q.dead = true; await q.ic.start(q.link); q.dead = false;
+        q.ic.plan.pump = q.ic.plan.fan = null; q.ic.plan.flaps = null;
+        q.link.readDid = ((rd) => (d) => (hx(d) === '630C' && q.flaky ? Promise.resolve({ ok: false, nrc: null, reason: 'timeout' }) : rd(d)))(q.link.readDid);
+        q.flaky = true; await q.ic.on();
+        assert.deepStrictEqual(q.sent, MAX.slice(1)); assert.strictEqual(q.ic.view().parts[0].state, 'no answer yet');
+        q.sent.length = 0; q.flaky = false; q.clock += SOFT_RETRY_MS - 500; assert.strictEqual(q.ic.tick(), null);
+        q.clock += 500; await q.ic.tick();
+        assert.deepStrictEqual(q.sent, MAX, 'a few seconds later, not a whole hold later');
+        assert.strictEqual(q.ic.view().parts[0].state, 'accepted');
+    }],
+    ['what the unit took is saved: after a restart with a busy link the car is still known, and nothing is read for it', async () => {
+        const MAX = ['2F610C030064', '2F6106031DC3', '2F6118032710'];
+        const r = rig(['630C', '6306'], ['6109', '60DA']);          // a G20 330i: the fan's reads refused, 6118 taken
+        await r.ic.start(r.link); await r.ic.on();
+        assert.deepStrictEqual(r.sent.filter((s) => MAX.indexOf(s) >= 0), MAX);
+        assert.strictEqual(r.set.intercoolPlan, 'fan:6118;flaps:610C;pump:6106');
+        const again = rig([]); again.set.intercoolPlan = r.set.intercoolPlan; again.dead = true;
+        again.ic = new Intercool({ settings: { get: (k) => again.set[k], set: (k, v) => { again.set[k] = v; } }, log: { info() {}, error() {} } }, { rpm: () => again.rpm, now: () => again.clock });
+        await again.ic.start(again.link);
+        assert.deepStrictEqual(again.reads, [], 'all three known: no read');
+        assert(again.ic.view().parts.every((p) => p.has === true));
+        again.dead = false; await again.ic.on();
+        assert.deepStrictEqual(again.sent, MAX);
+        // a saved plan with something that is no command of ours is not used
+        const bad = rig([]); bad.set.intercoolPlan = 'flaps:6104;pump:XXXX;nonsense';
+        bad.ic = new Intercool({ settings: { get: (k) => bad.set[k], set() {} }, log: { info() {}, error() {} } }, { rpm: () => bad.rpm, now: () => bad.clock });
+        assert.strictEqual(bad.ic.plan, null);
+    }],
+    ['a command or a hand-back with no answer goes again; the fan\'s try-in-turn is not used up by a busy link', async () => {
+        const r = rig(['630C', '6306', '6309']);
+        await r.ic.start(r.link); r.deaf = ['610C'];
+        await r.ic.on();
+        assert.deepStrictEqual(r.ic.view().parts.map((p) => p.state), ['timeout', 'accepted', 'accepted']);
+        r.sent.length = 0; r.deaf = []; r.clock += SOFT_RETRY_MS; await r.ic.tick();
+        assert.strictEqual(r.sent.length, 3); assert.strictEqual(r.ic.view().parts[0].state, 'accepted');
+        r.clock += SOFT_RETRY_MS; assert.strictEqual(r.ic.tick(), null, 'all answered: back to the 15 s hold');
+        // never answering: a few quick tries, then the hold's own pace
+        r.deaf = ['610C']; let quick = 0;
+        for (let i = 0; i < 12; i++) { r.clock += SOFT_RETRY_MS; if (r.ic.tick()) { quick++; await new Promise((ok) => setImmediate(ok)); await new Promise((ok) => setImmediate(ok)); } }
+        assert(quick >= 3 && quick <= 7, 'quick tries: ' + quick);
+        // the hand-back: what got no answer is sent again
+        r.deaf = ['6106']; r.sent.length = 0; await r.ic.off();
+        assert.deepStrictEqual(r.sent.slice().sort(), ['2F610600', '2F610900', '2F610C00']);
+        r.sent.length = 0; r.deaf = []; r.clock += SOFT_RETRY_MS; await r.ic.tick();
+        assert.deepStrictEqual(r.sent, ['2F610600']);
+        r.sent.length = 0; r.clock += SOFT_RETRY_MS * 3; assert.strictEqual(r.ic.tick(), null); assert.deepStrictEqual(r.sent, []);
+        // the fan's three controls with the link busy: not "not on this car", tried again
+        const f = rig(['630C', '6306'], ['6109', '60DA']);
+        await f.ic.start(f.link); f.deaf = ['6109', '6118', '60DA'];
+        await f.ic.on();
+        assert.strictEqual(f.ic.view().parts[2].state, 'no answer yet');
+        f.deaf = []; f.sent.length = 0; f.clock += SOFT_RETRY_MS; await f.ic.tick();
+        assert(f.sent.indexOf('2F6118032710') >= 0); assert.strictEqual(f.ic.view().parts[2].state, 'accepted');
+    }],
+    ['the app\'s link (diaglink.js) lets one request out at a time, and one that fails does not hold up the next', async () => {
+        const Module = require('module'), load = Module._load;
+        let out = 0, most = 0; const order = [];
+        class Diag {
+            constructor() { this.available = true; }
+            async init() { return this; }
+            on() {}
+            physical(t, sid, data) { out++; most = Math.max(most, out); order.push('s' + data[1]); return new Promise((ok, no) => setTimeout(() => { out--; order.push('e' + data[1]); if (data[1] === 2) no(new Error('transport refused')); else ok([0x62, data[0], data[1], 1]); }, 5)); }
+        }
+        Module._load = function (req, parent, isMain) { return req === './kit/diag' ? { Diag, hex: (x) => x.toString(16), NRC: {}, replyTo: () => null } : load.call(this, req, parent, isMain); };
+        let link = null;
+        try {
+            const file = path.join(__dirname, '..', '..', 'apps', 'live_adjustments', 'diaglink.js');
+            delete require.cache[file];
+            link = await new (require(file).DiagLink)({}, { info() {}, error() {} }).init();
+            delete require.cache[file];
+        } finally { Module._load = load; }
+        const res = await Promise.all([link.readDid([0x63, 1]), link.readDid([0x63, 2]), link.sendToDme(0x2F, [0x61, 3, 0]), link.readDid([0x63, 4])]);
+        assert.strictEqual(most, 1, 'never two out together');
+        assert.deepStrictEqual(order, ['s1', 'e1', 's2', 'e2', 's3', 'e3', 's4', 'e4']);
+        assert.deepStrictEqual(res.map((r) => r.ok), [true, false, true, true]);
     }],
     ['never anything but more cooling, In Sport included: only the known commands at their top value, or a hand-back', async () => {
         const r = rig(['630C', '6306', '6309', '6213', '6214', '6511', '64DA']);

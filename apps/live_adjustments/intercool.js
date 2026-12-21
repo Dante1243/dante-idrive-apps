@@ -33,7 +33,11 @@
  *           tried in turn on MAX where no read answered: one this DME lacks is refused and nothing happens.
  *
  * Which of them a car has is found by READING each one's own read identifier first: a command goes only to an
- * actuator whose read answered. On a G20 330i (2026-12-22) the flaps opened with 610C and the pump took 6106; otherwise: the argument tables are BMW's, the framing is the one the
+ * actuator whose read answered. Only the engine unit's own refusal of a read counts as "not on this car": a read
+ * with no answer (the link busy with another app, the unit asleep) leaves it open and it is looked for again;
+ * what was once found stays found, and what the unit has taken is saved (key intercoolPlan, not shown in the
+ * menu), so a restart with a busy link still knows this car (on a G20 330i a busy link once made the flaps "not
+ * on this car"). A command with no answer goes again after 3 s, a hand-back with no answer is sent again too. On a G20 330i (2026-12-22) the flaps opened with 610C and the pump took 6106; otherwise: the argument tables are BMW's, the framing is the one the
  * exhaust flap was confirmed with; the 6013 / 6014 table gives no direction (100 is taken as open, as 610C says
  * it), so the tab shows the flap angle the DME reports next to it.
  *
@@ -42,9 +46,13 @@
  * tester's command go after a while, so MAX is sent again every 15 s; when the app stops, the car takes over.
  */
 const { flapFor, modeName } = require('./auto');
-const HOLD_MS = 15000, READ_MS = 2000, MIN_RPM = 500, RPM_GRACE_MS = 4000, PROBE_MS = 1500;
+const HOLD_MS = 15000, READ_MS = 4200, MIN_RPM = 500, RPM_GRACE_MS = 4000, PROBE_MS = 1500;
 const SPORT_DELAY_MS = 1500, SPORT_RETRY_MS = 10000;    // In Sport: after a mode change; between tries that were refused
-const SPORT_KEY = 'intercoolSport';
+const SPORT_KEY = 'intercoolSport', PLAN_KEY = 'intercoolPlan';
+const SOFT_RETRY_MS = 3000, SOFT_RUNS = 5, BACK_TRIES = 4;
+// the engine unit saying it does not have an identifier (a no); anything else, or no answer at all, is not one
+const REFUSED = [0x11, 0x12, 0x31, 0x7E, 0x7F];
+const hex4 = (n) => ('000' + n.toString(16).toUpperCase()).slice(-4);
 const u16 = (n) => [(n >> 8) & 0xFF, n & 0xFF];
 const did = (n) => [(n >> 8) & 0xFF, n & 0xFF];
 
@@ -83,6 +91,37 @@ class Intercool {
         this.state = {}; this.tried = {}; this.taken = []; this.back = {}; this.note = ''; this.noteType = '';
         this.lastSent = 0; this.lastRead = 0; this.ranAt = 0; this.turn = 0;
         this.drive = null; this.modeAt = 0; this.lastTry = 0;        // In Sport: the driving mode (raw), since when, the last try
+        this.owed = []; this.owedAt = 0; this.owedTries = 0;         // hand-backs that got no answer
+        this._load();
+    }
+
+    /** this group's commands on this car ([] while not known or not there) */
+    _cmds(g) { return (this.plan && this.plan[g.key]) || []; }
+    /** What this car took before (saved as 'flaps:610C;pump:6106+6111;fan:6118'): known without a read. */
+    _load() {
+        let saved = null;
+        try { saved = this.settings.get(PLAN_KEY); } catch (e) { saved = null; }
+        if (typeof saved !== 'string' || !saved) return;
+        const plan = {};
+        saved.split(';').forEach((part) => {
+            const kv = part.split(':'), g = GROUPS.filter((x) => x.key === kv[0])[0];
+            if (!g || !kv[1]) return;
+            const ids = kv[1].split('+'), all = [].concat.apply([], g.options);
+            const cmds = all.filter((c) => ids.indexOf(hex4(c.id)) >= 0);
+            if (cmds.length) plan[g.key] = cmds;
+        });
+        if (Object.keys(plan).length) { GROUPS.forEach((g) => { if (!plan[g.key]) plan[g.key] = null; }); this.plan = plan; }
+    }
+    _save() {
+        if (!this.plan || !this.settings.set) return;
+        const s = GROUPS.filter((g) => this.state[g.key] === 'accepted' && this._cmds(g).length).map((g) => g.key + ':' + this._cmds(g).map((c) => hex4(c.id)).join('+'));
+        if (!s.length) return;
+        // (what was saved before for a group that did not go this time is kept)
+        let old = '';
+        try { old = this.settings.get(PLAN_KEY) || ''; } catch (e) { old = ''; }
+        const keep = String(old).split(';').filter((p) => p && !s.some((x) => x.split(':')[0] === p.split(':')[0]));
+        const next = s.concat(keep).sort().join(';');
+        if (next !== old) { try { this.settings.set(PLAN_KEY, next); } catch (e) { this.log.error('intercooler plan', e); } }
     }
 
     get enabled() { return this.settings.get('intercool') === 'on'; }
@@ -118,27 +157,37 @@ class Intercool {
 
     /** The setting changed, or the link came up: look again; switched off while active: hand back. */
     async refresh() {
-        if (!this.enabled) { if (this.active || this.taken.length) await this.off('switched off'); this.plan = null; return; }
+        if (!this.enabled) { if (this.active || this.taken.length) await this.off('switched off'); return; }
         if (!this.active) await this.probe();
     }
 
     /** Read only: which of the actuators this DME has. */
     async probe() {
-        if (!this.link || !this.link.available) { this.plan = null; return; }
-        const plan = {};
+        if (!this.link || !this.link.available) return;          // what is known stays known
+        const plan = this.plan || {};
         for (const g of GROUPS) {
-            plan[g.key] = [];
+            if (plan[g.key] && plan[g.key].length) continue;     // found before: a car does not change
+            if (plan[g.key] && this.tried[g.key]) continue;      // refused, and its commands tried: settled
+            let found = null, open = false;
             for (const opt of g.options) {
                 const have = [];
                 for (const c of opt) {
-                    for (const rd of c.read) { const r = await this.link.readDid(did(rd), PROBE_MS); if (r && r.ok) { have.push(c); break; } }
+                    for (const rd of c.read) {
+                        let r = null;
+                        try { r = await this.link.readDid(did(rd), PROBE_MS); } catch (e) { r = null; }
+                        if (r && r.ok) { have.push(c); break; }
+                        if (!r || REFUSED.indexOf(r.nrc) < 0) open = true;       // no answer, busy, a timeout: not a no
+                    }
                 }
-                if (have.length) { plan[g.key] = have; break; }
+                if (have.length) { found = have; break; }
             }
+            plan[g.key] = found || (open ? null : []);
         }
         this.plan = plan;
-        this.log.info('intercooler: ' + GROUPS.map((g) => g.key + ' ' + (plan[g.key].map((c) => c.id.toString(16).toUpperCase()).join('+') || 'none')).join(', '));
+        this.log.info('intercooler: ' + GROUPS.map((g) => g.key + ' ' + (plan[g.key] === null ? 'no answer' : plan[g.key].map((c) => hex4(c.id)).join('+') || 'none')).join(', '));
     }
+    /** something still open (a read that got no answer)? */
+    _open() { return !this.plan || GROUPS.some((g) => this.plan[g.key] === null); }
 
     _say(note, type) { this.note = note; this.noteType = type || ''; }
 
@@ -147,33 +196,40 @@ class Intercool {
         if (!this.enabled || this.blocked || this.busy) return;
         const rpm = this.rpm();
         if (!(rpm > MIN_RPM)) return this._say('Needs the engine running', 'warn');
-        if (!this.plan) await this.probe();
+        if (this._open()) await this.probe();
         if (!this.plan) return this._say('No diagnostic link', 'warn');
-        if (!GROUPS.some((g) => this.plan[g.key].length || (g.tryAll && !this.tried[g.key]))) return this._say('This engine unit reports none of them', 'warn');
+        if (GROUPS.every((g) => this.plan[g.key] === null)) return this._say('The engine unit did not answer: try again in a moment', 'warn');
+        if (!GROUPS.some((g) => this._cmds(g).length || this.plan[g.key] === null || (g.tryAll && !this.tried[g.key]))) return this._say('This engine unit reports none of them', 'warn');
         this.active = true; this.ranAt = this.now();
         await this._send();
     }
 
-    async _send() {
+    async _send(again) {
         this.busy = true;
-        let any = false;
+        let any = false, soft = false;
         try {
+            if (again && this._open()) await this.probe();          // a part whose read got no answer: looked for again first
             for (const g of GROUPS) {
+                if (this.plan[g.key] === null) { this.state[g.key] = 'no answer yet'; soft = true; continue; }
                 let cmds = this.plan[g.key];
                 if (!cmds.length && g.tryAll && !this.tried[g.key]) {
                     // no read answered: each option's command once, the first the DME takes is this car's
-                    this.tried[g.key] = true;
+                    // (one that got no answer was not tried: the whole of it again next time)
+                    let unanswered = false;
                     for (const opt of g.options) {
                         let took = false;
                         for (const c of opt) {
                             let r = null;
                             try { r = await this.link.sendToDme(0x2F, did(c.id).concat([0x03], c.data)); } catch (e) { r = null; }
                             if (r && r.ok) { took = true; this.plan[g.key].push(c); if (this.taken.indexOf(c.id) < 0) this.taken.push(c.id); }
+                            else if (!r || r.nrc == null) unanswered = true;
                         }
                         if (took) break;
                     }
-                    this.log.info('intercooler: ' + g.key + ' tried, ' + (this.plan[g.key].map((c) => c.id.toString(16).toUpperCase()).join('+') || 'all refused'));
-                    this.state[g.key] = this.plan[g.key].length ? 'accepted' : 'not on this car';
+                    const got = this.plan[g.key].length > 0;
+                    if (got || !unanswered) this.tried[g.key] = true; else soft = true;
+                    this.log.info('intercooler: ' + g.key + ' tried, ' + (this.plan[g.key].map((c) => hex4(c.id)).join('+') || (unanswered ? 'no answer' : 'all refused')));
+                    this.state[g.key] = got ? 'accepted' : unanswered ? 'no answer yet' : 'not on this car';
                     any = any || this.plan[g.key].length > 0;
                     continue;
                 }
@@ -182,15 +238,19 @@ class Intercool {
                 for (const c of cmds) {
                     let r = null;
                     try { r = await this.link.sendToDme(0x2F, did(c.id).concat([0x03], c.data)); } catch (e) { r = { ok: false, reason: String((e && e.message) || e) }; }
-                    if (r && r.ok) { ok = true; if (this.taken.indexOf(c.id) < 0) this.taken.push(c.id); } else why = (r && r.reason) || 'rejected';
+                    if (r && r.ok) { ok = true; if (this.taken.indexOf(c.id) < 0) this.taken.push(c.id); }
+                    else { why = (r && r.reason) || 'rejected'; if (!r || r.nrc == null) soft = true; }       // no answer: not a refusal
                 }
                 this.state[g.key] = ok ? 'accepted' : why;
                 any = any || ok;
             }
         } finally { this.busy = false; }
-        this.lastSent = this.now();
-        if (any) this._say('Held by the app: sent again every ' + HOLD_MS / 1000 + ' s', 'go');
-        else { this.active = false; this._say('The engine unit refused all of it', 'warn'); }
+        // a part with no answer (the link busy): the whole of it again in a few seconds, not at the next hold
+        // (a few times in a row at most: a part that never answers does not make the hold a hammer)
+        this.softRuns = soft && any ? (this.softRuns || 0) + 1 : 0;
+        this.lastSent = this.now() - (this.softRuns > 0 && this.softRuns <= SOFT_RUNS ? HOLD_MS - SOFT_RETRY_MS : 0);
+        if (any) { this._save(); this._say('Held by the app: sent again every ' + HOLD_MS / 1000 + ' s', 'go'); }
+        else { this.active = false; this._say(soft ? 'The engine unit did not answer: try again in a moment' : 'The engine unit refused all of it', 'warn'); }
     }
 
     /** OEM: everything this app took is handed back. */
@@ -199,9 +259,15 @@ class Intercool {
         const ids = this.taken.slice();
         this.taken = [];
         this.busy = true;
+        const owed = [];
         try {
-            for (const id of ids) { try { await this.link.sendToDme(0x2F, did(id).concat([0x00])); } catch (e) { this.log.error('intercooler hand back', e); } }
+            for (const id of ids) {
+                let r = null;
+                try { r = await this.link.sendToDme(0x2F, did(id).concat([0x00])); } catch (e) { this.log.error('intercooler hand back', e); }
+                if (!r || (!r.ok && r.nrc == null)) owed.push(id);          // no answer: owed, sent again from tick()
+            }
         } finally { this.busy = false; }
+        this.owed = owed; this.owedAt = this.now(); this.owedTries = 0;
         GROUPS.forEach((g) => { if (this.state[g.key] === 'accepted') this.state[g.key] = 'handed back'; });
         this._say(why ? 'Handed back to the car: ' + why : 'Handed back to the car', '');
     }
@@ -219,10 +285,17 @@ class Intercool {
             if (s === true && !this.active && rpm > MIN_RPM && now - this.lastTry >= SPORT_RETRY_MS) { this.lastTry = now; return this.on(); }
             if (s === false && this.active) return this.off('left Sport mode');
         }
+        // a hand-back that got no answer: again, a few times (the unit lets a tester's command go by itself anyway)
+        if (!this.active && this.owed.length && now - this.owedAt >= SOFT_RETRY_MS) {
+            if (this.owedTries >= BACK_TRIES) { this.owed = []; return null; }
+            const tries = this.owedTries + 1;
+            this.taken = this.owed.slice();
+            return this.off('sent again').then(() => { this.owedTries = tries; });
+        }
         if (!this.active) return null;
         if (rpm > MIN_RPM) this.ranAt = now;
         else if (now - this.ranAt > RPM_GRACE_MS) return this.off('engine stopped');
-        if (now - this.lastSent >= HOLD_MS) return this._send();
+        if (now - this.lastSent >= HOLD_MS) return this._send(true);
         return null;
     }
 
@@ -250,11 +323,12 @@ class Intercool {
             active: this.active, busy: this.busy, note: this.note, noteType: this.noteType, blocked: this.blocked,
             follow: this.follow, sport: this.sport(), drive: this.drive == null || this.sport() === null ? '' : modeName(this.drive),
             running: rpm > MIN_RPM, rpm, minRpm: MIN_RPM, probed: !!this.plan,
-            parts: GROUPS.map((g) => ({ name: g.name, has: this.plan ? this.plan[g.key].length > 0 : null, state: this.state[g.key] || '',
-                willTry: !!(this.plan && !this.plan[g.key].length && g.tryAll && !this.tried[g.key]) })),
+            parts: GROUPS.map((g) => ({ name: g.name, has: this.plan && this.plan[g.key] ? this.plan[g.key].length > 0 : null, state: this.state[g.key] || '',
+                open: !!(this.plan && this.plan[g.key] === null),
+                willTry: !!(this.plan && this.plan[g.key] && !this.plan[g.key].length && g.tryAll && !this.tried[g.key]) })),
             back: Object.assign({}, this.back),
         };
     }
 }
 
-module.exports = { Intercool, GROUPS, BACK, HOLD_MS, MIN_RPM, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS };
+module.exports = { Intercool, GROUPS, BACK, HOLD_MS, MIN_RPM, RPM_GRACE_MS, SPORT_DELAY_MS, SPORT_RETRY_MS, SOFT_RETRY_MS };

@@ -245,7 +245,7 @@ function drawIntercool(cv, G, t, m, act, bottom) {
     const reads = [num(b.flapDeg) ? 'at ' + Math.round(b.flapDeg) + '\u00B0' : '', num(b.pumpPct) ? Math.round(b.pumpPct) + ' %' : [num(b.pumpSpeed) && Math.round(b.pumpSpeed) + ' %', num(b.pumpAmp) && b.pumpAmp.toFixed(1) + ' A'].filter(Boolean).join(', '), num(b.fanPct) ? Math.round(b.fanPct) + ' %' : ''];
     (m.parts || []).forEach((p, i) => {
         const y = G.TOP + 78 + i * 58;
-        const st = p.state || (p.has === null ? 'not looked for yet' : p.has ? 'ready' : p.willTry ? 'tried on Max' : 'not on this car');
+        const st = p.state || (p.open ? 'no answer yet' : p.has === null ? 'not looked for yet' : p.has ? 'ready' : p.willTry ? 'tried on Max' : 'not on this car');
         const c = st === 'accepted' ? go : st === 'ready' || st === 'handed back' || st === 'tried on Max' ? t.text : p.has === false || p.has === null ? t.dim : warn;
         cv.text(p.name, x0, y, 26, t.dim, { font: 'bold', spacing: 0.3 });
         cv.text(st, x0 + 300, y, 26, c, { font: 'bold' });
