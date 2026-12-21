@@ -119,12 +119,12 @@ function noteLine(cv, G, t, m, bottom) {
     cv.text(m.note, W / 2, bottom - 80, 18, c, { align: 'center', font: 'label' });
 }
 
-/** A row of equal buttons centred across the page bottom; spec = [label, run, selected]. */
+/** A row of equal buttons centred across the page bottom; spec = [label, run, selected, free (pressable while busy)]. */
 function buttonRow(cv, G, t, specs, bottom, bw, busy, keyPrefix) {
     const bh = 56, gap = 26, by = bottom - 56;
     let bx = (W - (specs.length * bw + (specs.length - 1) * gap)) / 2;
-    specs.forEach(([label, run, on], i) => {
-        const opts = { key: keyPrefix + i, busy: !!busy };
+    specs.forEach(([label, run, on, free], i) => {
+        const opts = { key: keyPrefix + i, busy: !!busy && !free };
         if (on) Object.assign(opts, { color: RED(t), primary: true });
         G.button(cv, t, bx, by, bw, bh, label, run || (() => {}), opts);
         bx += bw + gap;
@@ -257,7 +257,8 @@ function drawIntercool(cv, G, t, m, act, bottom) {
     const sportText = !m.follow ? '' : ' · In Sport: ' + (m.sport === null || m.sport === undefined ? 'waiting for the driving mode' : m.drive + (m.sport ? ', Max' : ', left to the car'));
     cv.text(m.blocked ? 'Stop all is on' : rpmText + sportText, W / 2, bottom - 108, 16, m.blocked ? warn : t.dim, { align: 'center', font: 'label' });
     noteLine(cv, G, t, m, bottom);
-    buttonRow(cv, G, t, [['Max', act.icMax, on && !m.follow], ['OEM', act.icOem, !on && !m.follow], ['In Sport', act.icSport, !!m.follow]], bottom, 236, m.busy, 'la_ic');
+    // OEM stays pressable while Max is being sent (as the Exhaust Flap's OEM): it stops the send and hands back
+    buttonRow(cv, G, t, [['Max', act.icMax, on && !m.follow], ['OEM', act.icOem, !on && !m.follow, true], ['In Sport', act.icSport, !!m.follow]], bottom, 236, m.busy, 'la_ic');
     return cv;
 }
 
