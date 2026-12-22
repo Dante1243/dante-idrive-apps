@@ -23,7 +23,7 @@ KOR translation : 잼님
 
 ## 포함된 작업
 
-- Redline, Service, M Vitals, eDrive, Live Data, G-Force, Warm-Up, Virtual Dyno,
+- Redline, Service, M Vitals, eDrive, Live Data, G-Force, Virtual Dyno,
   Brake Test, Drag Timer, Fault Scanner, Engine Config, Transmission Config,
   Doom의 공통 설정 및 앱 표시 문구 번역.
 - `kit/runtime/locales/ko.tsv`와 `ko.json`: 한국어 사전 3,612개 항목.
@@ -82,7 +82,7 @@ Python 3와 Node.js 14 이상이 필요합니다. 기존 프로젝트에 이미 
 다른 앱도 원본 ID를 뒤에 적으면 됩니다. 예:
 
 ```sh
-python kit/tools/make_kit.py --language ko redline service car_vitals edrive warmup gforce
+python kit/tools/make_kit.py --language ko redline service car_vitals edrive gforce
 ```
 
 앱 이름을 생략하면 전체 14개 앱을 한국어로 빌드합니다.

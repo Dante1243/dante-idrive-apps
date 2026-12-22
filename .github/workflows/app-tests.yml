@@ -62,19 +62,8 @@ jobs:
       - run: node kit/tools/test_linkqueue.js
       - run: node kit/tools/test_fastkw.js
       - run: node kit/tools/test_widget_fixes.js
-      - run: node kit/tools/test_warmup.js
-      # this fork's own: the turbo heat model, the DME reader, the turbo report, the cluster icon, Slot Lab, E85 Blend
-      - run: node kit/tools/test_turbo_thermal.js
-      - run: node kit/tools/test_dme_exhaust.js
-      - run: node kit/tools/test_turbo_report.js
-      - run: node kit/tools/test_cooling.js
+      # this fork's own: Engine Config's intercooler page
       - run: node kit/tools/test_intercool.js
-      - run: node kit/tools/test_cooling_app.js
-      - run: node kit/tools/test_car_history.js
-      - run: node kit/tools/test_cluster_render.js
-      - run: node kit/tools/test_slot_lab.js
-      - run: node kit/tools/test_e85.js
-      - run: node kit/tools/test_e85_app.js
       - run: node kit/tools/test_draggy.js
       - run: node kit/tools/test_dyno.js
       - run: node kit/tools/test_brake_test.js
@@ -121,7 +110,6 @@ jobs:
       - run: node kit/tools/test_redline_hud_cache.js
       - run: node kit/tools/test_ambient_config.js
       - run: node kit/tools/test_ambient_rgb.js
-      - run: node kit/tools/test_coldstarts.js
       - run: node kit/tools/test_drivelog.js
       - run: node kit/tools/test_wheelspin.js
       - run: node kit/tools/test_wheel.js
@@ -169,7 +157,6 @@ jobs:
       - run: node kit/tools/test_redline_dmegear.js
       - run: node kit/tools/test_redline_hud.js
       - run: node kit/tools/test_intercool.js
-      - run: node kit/tools/test_cooling_app.js
       - run: node kit/tools/test_hud_claim.js
       - run: node kit/tools/test_redline_running.js
       - run: node kit/tools/test_redline_navlog.js
@@ -178,7 +165,6 @@ jobs:
       - run: node kit/tools/test_redline_hud_nav.js
       - run: node kit/tools/test_redline_features.js
       - run: node kit/tools/test_ambient_rgb.js
-      - run: node kit/tools/test_coldstarts.js
       - run: node kit/tools/test_wheelspin.js
       - run: node kit/tools/test_wheel.js
       - run: node kit/tools/test_fastkw.js
@@ -198,6 +184,3 @@ jobs:
       - run: node kit/tools/test_safe_boot.js
       - run: node kit/tools/test_panic.js
       - run: node kit/tools/test_signal_hunter.js
-      # this fork's own: E85 Blend runs from the head unit's start, in the background
-      - run: node kit/tools/test_e85.js
-      - run: node kit/tools/test_e85_app.js

@@ -395,7 +395,7 @@ NOT WARMING	НЕ ПРОГРЕВАЕТСЯ
 electric driving	движение на электротяге
 drive to warm up	двигайтесь для прогрева
 NO OIL TEMP	НЕТ ТЕМПЕРАТУРЫ МАСЛА
-OIL HOT - EASE OFF	МАСЛО ГОРЯЧЕЕ — СНИЗЬТЕ НАГРУЗКУ
+Oil hot: ease off	МАСЛО ГОРЯЧЕЕ — СНИЗЬТЕ НАГРУЗКУ
 COOLED - OK TO SWITCH OFF	ОСТЫЛО — МОЖНО ГЛУШИТЬ
 TURBO COOL-DOWN	ОХЛАЖДЕНИЕ ТУРБИНЫ
 WARMING UP	ПРОГРЕВ
@@ -404,7 +404,7 @@ COOL-DOWN LEFT	ОСТАЛОСЬ ОХЛАЖДЕНИЯ
 OIL READY IN	МАСЛО ПРОГРЕЕТСЯ ЧЕРЕЗ
 COOLANT READY IN	ОЖ ПРОГРЕЕТСЯ ЧЕРЕЗ
 Oil ready in ~	Масло прогреется примерно через
-Engine off - oil not warming	Двигатель выключен — масло не прогревается
+Engine off, oil not warming	Двигатель выключен — масло не прогревается
 Oil not warming	Масло не прогревается
 Oil warm	Масло прогрето
 keep it gentle	избегайте нагрузок

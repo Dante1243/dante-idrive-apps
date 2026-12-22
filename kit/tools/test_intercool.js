@@ -281,7 +281,7 @@ const checks = [
         assert.deepStrictEqual(r.sent.filter((s) => /03....$/.test(s)), ['2F610C030064', '2F6106031DC3'], 'the fan is not sent any more');
         assert.deepStrictEqual(r.sent.filter((s) => /00$/.test(s) && s.length === 8).sort(), ['2F610600', '2F610C00'], 'both that went are handed back');
         const v = r.ic.view();
-        assert(!v.active && !v.busy && /Handed back/.test(v.note), v.note);
+        assert(!v.active && !v.busy && /Handed back|Back to normal car control/.test(v.note), v.note);
         assert.deepStrictEqual(r.ic.taken, []);
         r.onSend = null; r.sent.length = 0; r.clock += HOLD_MS * 2; assert.strictEqual(r.ic.tick(), null); assert.deepStrictEqual(r.sent, [], 'not held after it');
         // the same on a hold, by Stop all

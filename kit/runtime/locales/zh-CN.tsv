@@ -393,7 +393,7 @@ NOT WARMING	未升温
 electric driving	纯电行驶
 drive to warm up	行驶暖机
 NO OIL TEMP	无机油温度
-OIL HOT - EASE OFF	机油过热，请降低负荷
+Oil hot: ease off	机油过热，请降低负荷
 COOLED - OK TO SWITCH OFF	已冷却，可以熄火
 TURBO COOL-DOWN	涡轮冷却中
 WARMING UP	暖机中
@@ -402,7 +402,7 @@ COOL-DOWN LEFT	冷却剩余时间
 OIL READY IN	机油暖机剩余
 COOLANT READY IN	冷却液暖机剩余
 Oil ready in ~	机油预计还需约
-Engine off - oil not warming	发动机关闭，机油未升温
+Engine off, oil not warming	发动机关闭，机油未升温
 Oil not warming	机油未升温
 Oil warm	机油已热
 keep it gentle	保持温和驾驶
@@ -2068,7 +2068,7 @@ GEAR	挡位
 Version	版本
 GEARBOX READY IN	变速箱暖机剩余
 GEARBOX WARMING UP	变速箱暖机中
-GEARBOX HOT - EASE OFF	变速箱过热，请降低负荷
+Gearbox hot: ease off	变速箱过热，请降低负荷
 MIN	分钟
 CHECK CONTROL	检查控制信息
 cell	电芯
@@ -3204,7 +3204,7 @@ Time per 10 km	每 10 km 用时
 Hardest braking	最强制动
 Hard brakes per 100 km	每 100 km 急刹次数
 Most power	最大功率
-Peak g, any way	峰值 G 值（任意方向）
+Peak g, any direction	峰值 G 值（任意方向）
 Hottest oil	最高机油温度
 Hottest coolant	最高冷却液温度
 Oil warm-up from cold	冷机机油暖机
@@ -3216,7 +3216,7 @@ The speed line appears after the first minute	车速线在第一分钟后出现
 Recorded before Warm-Up 1.12: temperatures only	记录于 Warm-Up 1.12 之前：仅有温度
 Recorded from the next engine start	从下次发动机启动起记录
 Each drive shows up here with its numbers, its speed over time and its temperatures.	每次行程都会显示在这里，含各项数值、车速随时间变化和温度。
-odometer; short drives: speed added up	里程表；短行程：按车速累计
+odometer (from speed on short drives)	里程表；短行程：按车速累计
 % of it moving	其中行驶占 %
 while moving	行驶中
 stronger than 0.5 g	强于 0.5 g
@@ -3252,9 +3252,9 @@ Press Mark a change again to mark it now	再按一次“标记改动”即可立
 Nothing marked yet	尚无标记
 After a service, a new part, new tyres or a changed setting, press Mark a change twice.	保养、换新件、换新胎或更改设置后，请连按两次“标记改动”。
 Pick what it was in Settings > Change to mark. Then drive: this view shows what changed.	在 设置 > 要标记的改动 中选择改动内容。然后正常行驶：此视图会显示变化。
-Each value gets a bar: right of 0 more than before, left less. Green is better, red is worse,	每项数值对应一根柱：在 0 右侧表示比之前多，左侧表示少。绿色表示更好，红色表示更差，
-grey is within the normal variation of your drives. Speed, time and power only show as changed:	灰色表示在你行驶的正常波动范围内。车速、时间和功率只显示“有变化”：
-they follow the traffic and the right foot more than the part that changed.	它们更多取决于路况和你的右脚，而不是更换的零件。
+A bar to the right of 0 is more than before, to the left is less. Green is better, red is worse,	每项数值对应一根柱：在 0 右侧表示比之前多，左侧表示少。绿色表示更好，红色表示更差，
+grey is the normal variation between drives. Speed, time and power only show as changed:	灰色表示在你行驶的正常波动范围内。车速、时间和功率只显示“有变化”：
+traffic and your right foot affect them more than the part you changed.	它们更多取决于路况和你的右脚，而不是更换的零件。
 Before and after:	前后对比：
 marked	已标记
 Mark a change	标记改动
@@ -3280,7 +3280,7 @@ Drives	行程
 estimate from rpm and power	按转速和功率估算
 ready in ~	预计就绪还需 ~
 oil warm	机油已热
-not sent by this car yet	此车尚未发送
+no reading from the car yet	此车尚未发送
 too hot: drive gently	过热：请轻柔驾驶
 hot: keep an eye on it	偏热：请留意
 warm, ready	已热，就绪
@@ -3297,7 +3297,7 @@ TOO HOT	过热
 NOT YET	尚未就绪
 too hot. Drive gently until it comes down.	过热。请轻柔驾驶，直到温度降下来。
 still cold. Keep it gentle: no full throttle, no high revs.	仍是冷机。请轻柔驾驶：不要全油门，不要高转速。
-Everything the car sends is warm. It is ready for harder driving.	车辆发送的所有温度都已正常。可以进行较激烈的驾驶。
+Every temperature from the car is warm. Ready for harder driving.	车辆发送的所有温度都已正常。可以进行较激烈的驾驶。
 s of gentle driving before switching off	秒轻柔驾驶后再熄火
 s: cooled, ok to switch off	秒：已冷却，可以熄火
 rpm (red: hard, green: gentle), power in amber	转速（红：激烈，绿：轻柔），功率为琥珀色

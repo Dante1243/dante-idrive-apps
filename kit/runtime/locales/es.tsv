@@ -97,7 +97,7 @@ Gearbox oil is warm at	Aceite del cambio caliente desde
 GEARBOX	CAMBIO
 GEARBOX READY IN	CAMBIO LISTO EN
 GEARBOX WARMING UP	CALENTANDO CAMBIO
-GEARBOX HOT - EASE OFF	CAMBIO CALIENTE - AFLOJA
+Gearbox hot: ease off	CAMBIO CALIENTE - AFLOJA
 Tyre card	Tarjeta de neumáticos
 Tyre temperatures	Temperaturas de neumáticos
 xDrive card	Tarjeta xDrive
@@ -402,7 +402,7 @@ NOT WARMING	NO SE CALIENTA
 electric driving	conducción eléctrica
 drive to warm up	conduce para calentar
 NO OIL TEMP	SIN TEMP. ACEITE
-OIL HOT - EASE OFF	ACEITE CALIENTE - AFLOJA
+Oil hot: ease off	ACEITE CALIENTE - AFLOJA
 COOLED - OK TO SWITCH OFF	ENFRIADO - YA PUEDES APAGAR
 TURBO COOL-DOWN	ENFRIANDO TURBO
 WARMING UP	CALENTANDO
@@ -411,7 +411,7 @@ COOL-DOWN LEFT	ENFRIAMIENTO RESTANTE
 OIL READY IN	ACEITE LISTO EN
 COOLANT READY IN	REFRIGERANTE LISTO EN
 Oil ready in ~	Aceite listo en ~
-Engine off - oil not warming	Motor apagado - el aceite no se calienta
+Engine off, oil not warming	Motor apagado - el aceite no se calienta
 Oil not warming	El aceite no se calienta
 Oil warm	Aceite caliente
 keep it gentle	conduce con suavidad

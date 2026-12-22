@@ -302,7 +302,7 @@ Gearbox oil is warm at	미션오일 예열 완료 온도
 GEARBOX	미션오일
 GEARBOX READY IN	미션오일 예열까지
 GEARBOX WARMING UP	미션오일 예열 중
-GEARBOX HOT - EASE OFF	미션오일 과열 - 부하를 줄이세요
+Gearbox hot: ease off	미션오일 과열 - 부하를 줄이세요
 Tyre card	타이어 정보
 Tyre temperatures	타이어 온도
 xDrive card	xDrive 정보
@@ -607,7 +607,7 @@ NOT WARMING	예열되지 않음
 electric driving	전기 주행
 drive to warm up	주행하여 예열
 NO OIL TEMP	유온 정보 없음
-OIL HOT - EASE OFF	유온 높음 - 부하를 줄이세요
+Oil hot: ease off	유온 높음 - 부하를 줄이세요
 COOLED - OK TO SWITCH OFF	냉각 완료 - 시동 종료 가능
 TURBO COOL-DOWN	터보 냉각
 WARMING UP	예열 중
@@ -616,7 +616,7 @@ COOL-DOWN LEFT	남은 냉각 시간
 OIL READY IN	오일 예열까지
 COOLANT READY IN	냉각수 예열까지
 Oil ready in ~	오일 예열까지 약
-Engine off - oil not warming	엔진 꺼짐 - 오일 예열 중단
+Engine off, oil not warming	엔진 꺼짐 - 오일 예열 중단
 Oil not warming	오일 예열되지 않음
 Oil warm	오일 예열 완료
 keep it gentle	부드럽게 주행하세요
@@ -3118,7 +3118,7 @@ Time per 10 km	10 km당 시간
 Hardest braking	가장 강한 제동
 Hard brakes per 100 km	100 km당 급제동
 Most power	최대 출력
-Peak g, any way	최대 G (모든 방향)
+Peak g, any direction	최대 G (모든 방향)
 Hottest oil	최고 오일 온도
 Hottest coolant	최고 냉각수 온도
 Oil warm-up from cold	냉간 시동 후 오일 예열
@@ -3130,7 +3130,7 @@ The speed line appears after the first minute	속도 그래프는 1분 뒤부터
 Recorded before Warm-Up 1.12: temperatures only	엔진 예열 1.12 이전 기록: 온도만 있음
 Recorded from the next engine start	다음 시동부터 기록합니다
 Each drive shows up here with its numbers, its speed over time and its temperatures.	주행마다 수치, 시간별 속도, 온도가 여기에 표시됩니다.
-odometer; short drives: speed added up	누적 주행거리 기준; 짧은 주행은 속도로 계산
+odometer (from speed on short drives)	누적 주행거리 기준; 짧은 주행은 속도로 계산
 % of it moving	% 주행 중
 while moving	주행 중 평균
 stronger than 0.5 g	0.5 g보다 강함
@@ -3166,9 +3166,9 @@ Press Mark a change again to mark it now	지금 표시하려면 변경 표시를
 Nothing marked yet	아직 표시 없음
 After a service, a new part, new tyres or a changed setting, press Mark a change twice.	정비, 새 부품, 새 타이어, 설정 변경 후 변경 표시를 두 번 누르세요.
 Pick what it was in Settings > Change to mark. Then drive: this view shows what changed.	무엇이었는지 설정 > 표시할 변경에서 고른 뒤 주행하세요: 이 화면에 무엇이 바뀌었는지 나옵니다.
-Each value gets a bar: right of 0 more than before, left less. Green is better, red is worse,	값마다 막대가 있습니다: 0 오른쪽은 전보다 많음, 왼쪽은 적음. 초록은 좋아짐, 빨강은 나빠짐,
-grey is within the normal variation of your drives. Speed, time and power only show as changed:	회색은 평소 주행의 정상 범위 안입니다. 속도·시간·출력은 바뀜으로만 표시합니다:
-they follow the traffic and the right foot more than the part that changed.	바뀐 부품보다 교통 상황과 운전 습관을 더 따르기 때문입니다.
+A bar to the right of 0 is more than before, to the left is less. Green is better, red is worse,	값마다 막대가 있습니다: 0 오른쪽은 전보다 많음, 왼쪽은 적음. 초록은 좋아짐, 빨강은 나빠짐,
+grey is the normal variation between drives. Speed, time and power only show as changed:	회색은 평소 주행의 정상 범위 안입니다. 속도·시간·출력은 바뀜으로만 표시합니다:
+traffic and your right foot affect them more than the part you changed.	바뀐 부품보다 교통 상황과 운전 습관을 더 따르기 때문입니다.
 Before and after:	전과 후:
 marked	표시:
 Mark a change	변경 표시
@@ -3194,7 +3194,7 @@ Drives	주행
 estimate from rpm and power	회전수와 출력으로 추정
 ready in ~	준비까지 약
 oil warm	오일 예열됨
-not sent by this car yet	이 차량이 아직 보내지 않음
+no reading from the car yet	이 차량이 아직 보내지 않음
 too hot: drive gently	너무 뜨거움: 부드럽게 운전하세요
 hot: keep an eye on it	뜨거움: 지켜보세요
 warm, ready	예열됨, 준비 완료
@@ -3211,7 +3211,7 @@ TOO HOT	너무 뜨거움
 NOT YET	아직
 too hot. Drive gently until it comes down.	너무 뜨겁습니다. 내려갈 때까지 부드럽게 운전하세요.
 still cold. Keep it gentle: no full throttle, no high revs.	아직 차갑습니다. 부드럽게 운전하세요: 풀 스로틀과 고회전은 피하세요.
-Everything the car sends is warm. It is ready for harder driving.	차량이 보내는 모든 온도가 충분합니다. 더 힘차게 달려도 됩니다.
+Every temperature from the car is warm. Ready for harder driving.	차량이 보내는 모든 온도가 충분합니다. 더 힘차게 달려도 됩니다.
 s of gentle driving before switching off	초 더 부드럽게 주행한 뒤 시동을 끄세요
 s: cooled, ok to switch off	초: 식었음, 시동을 꺼도 됩니다
 rpm (red: hard, green: gentle), power in amber	회전수 (빨강: 강함, 초록: 부드러움), 출력은 주황
