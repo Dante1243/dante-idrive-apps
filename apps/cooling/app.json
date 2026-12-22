@@ -2,7 +2,7 @@
   "id": "cooling",
   "title": "Cooling",
   "description": "What the car is doing to get rid of heat, as its engine unit says it: the grille air flaps, the radiator in and out, the fan, the heat management valve, the turbo's and the intercooler's electric pumps with their own temperatures and currents, intake and charge air, the condensation estimate and an estimate of the heat going into coolant and oil, with the coolant's trend. And one button for the most charge air cooling the car can give (experimental, behind its own setting): flaps open, intercooler pump and fan flat out, handed back with OEM, or by itself while the car is in a Sport mode, with or without the app on screen. For the Bosch DME8 / MG1 engine units (B38, B48, B58).",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "vendor": "dante",
   "loggingId": "OAA6",
   "iconGlyph": "cooling",

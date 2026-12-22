@@ -7,12 +7,14 @@
  *   v.cool               the Cooling page: { d: { rpm, coolant, torque, ambient }, x: the engine unit's readings
  *                        (readings.js), f: Fahrenheit, m: a steady clock in ms (what turns the fan and the pumps),
  *                        heat: kW into coolant and oil or null, hist: { ver, rows: [[ms, coolant, radiator out]] } }
- *   v.intercool          the Intercooler page: intercool.js view(), with back = what the unit reads back
+ *   v.intercool          the Intercooler page: intercool.js view(), with off, f and m as above, back = what the car says
+ *                        ({ flapDeg, pumpPct, pumpSpeed, pumpAmp, fanPct, chargeC, intakeC, coolantC, outsideC }) and
+ *                        hist: { ver, rows: [[ms, charge air, Max held]] }
  *   act                  { icMax, icOem, icSport }: the Intercooler's buttons
  *
  * The Cooling page is Warm-Up's Cooling tab as it was (this app took it over): the air path from the side (flaps,
  * radiator, fan), the charge air side, and on the right what the car is doing, the two electric pumps and the
- * coolant's trend. The Intercooler page is Engine Config's.
+ * coolant's trend. The Intercooler page is laid out the same way: the parts Max drives, the charge air and its trend, the buttons.
  *
  * Written to cost little a frame (the head unit's processor is a small one, and a page is drawn 60 times a second
  * while something on it turns): what does not change between frames is worked out once and kept - the trend's
@@ -23,7 +25,7 @@ const Cooling = require('./cooling');
 const W = 1600, H = 520;
 const GO = '#2fd27a';
 const LABEL = { font: 'bold', spacing: 0.3 }, BOLD = { font: 'bold' }, RIGHT = { align: 'right' }, RIGHT_BOLD = { align: 'right', font: 'bold' };
-const CENTER_BOLD = { align: 'center', font: 'bold' }, CENTER_LABEL = { align: 'center', font: 'bold', spacing: 0.3 }, CENTER_PLAIN = { align: 'center', font: 'label' };
+const CENTER_BOLD = { align: 'center', font: 'bold' }, CENTER_LABEL = { align: 'center', font: 'bold', spacing: 0.3 };
 const isNum = (v) => typeof v === 'number' && isFinite(v);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const shortTime = (s) => (s >= 90 ? '~' + Math.round(s / 60) + ' min' : '~' + Math.max(5, Math.round(s / 5) * 5) + ' s');
@@ -34,8 +36,7 @@ function draw(cv, G, t, v, act) {
     cv.clear(t.bg);
     const pages = v.pages || ['Cooling'], page = pages.indexOf(v.page) >= 0 ? v.page : pages[0];
     if (page === 'Intercooler') {
-        G.panel(cv, t, 24, G.TOP, W - 48, G.BOTTOM - G.TOP, null);
-        drawIntercool(cv, G, t, v.intercool || {}, act || {}, G.pageBottom(cv) - (cv.own ? G.MARGIN : 0));
+        drawIntercool(cv, G, t, v.intercool || {}, act || {});
     } else drawCooling(cv, G, t, v.cool || {});
     G.frame(cv, t, pages, pages.indexOf(page), v.badges || []);
     return cv;
@@ -61,16 +62,26 @@ function airIn(cv, G, t, m, x0, x1, y, h, share) {
         cv.line(x0 + off, yy, x0 + off + 50, yy, 3, c);
     }
 }
-/** An electric coolant pump: the housing with its outlet, the impeller turning as fast as it is driven. */
+/** An electric coolant pump, r px: the housing with its outlet, the impeller at turn degrees. */
+function pumpFace(cv, G, cx, cy, r, col, on, turn) {
+    const body = G.withAlpha(col, on ? 0.9 : 0.6), blade = G.withAlpha(col, on ? 0.75 : 0.4);
+    cv.fillRect(cx, cy - r, r + 12, 12, body);                         // the outlet, off the top of the housing
+    cv.arc(cx, cy, r - 5, r, 0, 360, body);
+    for (let i = 0; i < 5; i++) { const a = turn + i * 72; cv.arc(cx, cy, 7, r - 8, a, a + 30, blade); }
+    cv.circle(cx, cy, 6, col);
+}
+/** The radiator's fan, r px, its blades at turn degrees. */
+function fanFace(cv, G, cx, cy, r, col, on, turn) {
+    const blade = G.withAlpha(col, on ? 0.75 : 0.45);
+    cv.arc(cx, cy, r - 4, r, 0, 360, on ? col : G.withAlpha(col, 0.7));
+    for (let i = 0; i < 7; i++) { const a = turn + i * 360 / 7; cv.arc(cx, cy, 9, r - 8, a, a + 26, blade); }
+    cv.circle(cx, cy, 8, col);
+}
+/** A pump with its figures: how hard it is driven, its temperature and current, how long it runs on. */
 function pumpTile(cv, G, t, c, x, y, name, fault, drive, temp, amp, after, run) {
     const w = 294, h = 86, on = !fault && isNum(drive) && drive > 5, col = fault ? t.crit : on ? GO : t.dim;
     cv.roundRect(x, y, w, h, 10, G.withAlpha(t.text, 0.05));
-    const cx = x + 44, cy = y + 46, r = 27, body = G.withAlpha(col, on ? 0.9 : 0.6), blade = G.withAlpha(col, on ? 0.75 : 0.4);
-    cv.fillRect(cx, cy - r, r + 12, 12, body);                         // the outlet, off the top of the housing
-    cv.arc(cx, cy, r - 5, r, 0, 360, body);
-    const turn = on ? (c.m / 1000) * (0.5 + drive / 100 * 3) * 360 : 15;
-    for (let i = 0; i < 5; i++) { const a = turn + i * 72; cv.arc(cx, cy, 7, r - 8, a, a + 30, blade); }
-    cv.circle(cx, cy, 6, col);
+    pumpFace(cv, G, x + 44, y + 46, 27, col, on, on ? (c.m / 1000) * (0.5 + drive / 100 * 3) * 360 : 15);
     cv.text(name, x + 88, y + 28, 20, t.dim, LABEL);
     const val = fault || (!isNum(drive) ? '--' : on ? Math.round(drive) + ' %' : 'off');
     cv.text(val, x + 88, y + 62, 30, fault ? t.crit : on ? GO : isNum(drive) ? t.text : t.dim, BOLD);
@@ -211,70 +222,150 @@ function coolingMoves(c) {
 
 /* -------------------------------------------------------------- Intercooler -- */
 
-const RED = (t) => t.crit || '#ef2b2d';
-
-/** The status line just above the buttons: what the DME said, or why nothing was sent. */
-function noteLine(cv, t, m, bottom) {
-    if (!m.note) return;
-    const c = m.noteType === 'warn' ? (t.warn || '#d29922') : m.noteType === 'go' ? (t.go || GO) : t.dim;
-    cv.text(m.note, W / 2, bottom - 80, 18, c, CENTER_PLAIN);
+/** What a part is doing, for its chip: the words and their colour. */
+function partState(t, p) {
+    const st = p.state || (p.open ? 'no answer yet' : p.has === null || p.has === undefined ? 'not looked for yet' : p.has ? 'ready' : p.willTry ? 'tried on Max' : 'not on this car');
+    const c = st === 'accepted' ? GO : st === 'ready' || st === 'handed back' || st === 'tried on Max' ? t.text : st === 'not on this car' || st === 'not looked for yet' ? t.dim : t.warn;
+    return [st.charAt(0).toUpperCase() + st.slice(1), c];
 }
 
-/** A row of equal buttons centred across the page bottom; spec = [label, run, selected, free (pressable while busy)]. */
-function buttonRow(cv, G, t, specs, bottom, bw, busy, keyPrefix) {
-    const bh = 56, gap = 26, by = bottom - 56;
-    let bx = (W - (specs.length * bw + (specs.length - 1) * gap)) / 2;
-    specs.forEach((s, i) => {
-        const opts = { key: keyPrefix + i, busy: !!busy && !s[3] };
-        if (s[2]) { opts.color = RED(t); opts.primary = true; }
-        G.button(cv, t, bx, by, bw, bh, s[0], s[1] || (() => {}), opts);
-        bx += bw + gap;
-    });
-}
-
-/** A radiator fan seen face-on: shroud ring, six swept blades, hub (circles + lines only). */
-function drawFan(cv, G, t, cx, cy, r, col) {
-    cv.circle(cx, cy, r + 10, G.withAlpha('#ffffff', 0.10));
-    cv.circle(cx, cy, r + 4, t.bg);
-    cv.circle(cx, cy, r, G.withAlpha(col, 0.08));
-    for (let i = 0; i < 6; i++) {
-        const a = i * Math.PI / 3 + 0.3, a2 = a + 0.35;
-        const mx = cx + Math.cos(a) * r * 0.55, my = cy + Math.sin(a) * r * 0.55;
-        cv.line(cx + Math.cos(a) * r * 0.2, cy + Math.sin(a) * r * 0.2, mx, my, 16, col);
-        cv.line(mx, my, cx + Math.cos(a2) * r * 0.88, cy + Math.sin(a2) * r * 0.88, 12, col);
+/** One of the three parts: its picture (turning as the car says it runs), the car's own figure, and what became of the command. */
+function partTile(cv, G, t, x, y, h, p, kind, val, on, side, share, m) {
+    const w = 264, [st, sc] = partState(t, p), col = on ? GO : t.dim, cx = x + 48, cy = y + (h - 44) / 2 + 4;
+    cv.roundRect(x, y, w, h, 10, G.withAlpha(t.text, 0.05));
+    if (kind === 'flap') slats(cv, cx, cy - 36, 72, share, on ? GO : share === null ? t.dim : t.text);
+    else {
+        const turn = on ? (m / 1000) * (0.45 + share / 100 * 3.1) * 360 : 18;
+        if (kind === 'pump') pumpFace(cv, G, cx - 4, cy + 2, 32, col, on, turn); else fanFace(cv, G, cx, cy, 36, col, on, turn);
     }
-    cv.circle(cx, cy, r * 0.2, '#1a1e24');
-    cv.circle(cx, cy, r * 0.1, col);
+    cv.text(p.name || '', x + 96, cy - 16, 20, t.dim, LABEL);
+    cv.text(val, x + 96, cy + 20, 30, val === '--' ? t.dim : on ? GO : t.text, BOLD);
+    if (side) cv.text(side, x + w - 14, cy + 19, 20, t.dim, RIGHT);
+    cv.roundRect(x + 10, y + h - 42, w - 20, 32, 8, G.withAlpha(sc, st === 'Accepted' ? 0.2 : 0.1));
+    cv.text(st, x + w / 2, y + h - 19, st.length > 22 ? 17 : 20, sc, CENTER_BOLD);
 }
 
-/** Intercooler (intercool.js): the fan lit while the app holds MAX, each actuator's answer, what the DME reads back. */
-function drawIntercool(cv, G, t, m, act, bottom) {
-    const on = !!m.active, ice = t.accent2 || '#81c4ff', go = t.go || GO, warn = t.warn || '#d29922';
-    const r = Math.min(96, (bottom - G.TOP - 210) / 2), fx = 330, fy = G.TOP + 30 + r + 10;
-    drawFan(cv, G, t, fx, fy, r, on ? ice : G.withAlpha('#ffffff', 0.35));
-    cv.text(on ? 'MAX' : 'OEM', fx, fy + r + 62, 48, on ? ice : t.text, CENTER_LABEL);
-    // each actuator: on this car or not, and what the engine unit answered
-    const x0 = 640, b = m.back || {};
-    const pump = isNum(b.pumpPct) ? Math.round(b.pumpPct) + ' %'
-        : (isNum(b.pumpSpeed) ? Math.round(b.pumpSpeed) + ' %' : '') + (isNum(b.pumpSpeed) && isNum(b.pumpAmp) ? ', ' : '') + (isNum(b.pumpAmp) ? b.pumpAmp.toFixed(1) + ' A' : '');
-    const reads = [isNum(b.flapDeg) ? 'at ' + Math.round(b.flapDeg) + '\u00B0' : '', pump, isNum(b.fanPct) ? Math.round(b.fanPct) + ' %' : ''];
-    const parts = m.parts || [];
-    for (let i = 0; i < parts.length; i++) {
-        const p = parts[i], y = G.TOP + 78 + i * 58;
-        const st = p.state || (p.open ? 'no answer yet' : p.has === null ? 'not looked for yet' : p.has ? 'ready' : p.willTry ? 'tried on Max' : 'not on this car');
-        const c = st === 'accepted' ? go : st === 'ready' || st === 'handed back' || st === 'tried on Max' ? t.text : p.has === false || p.has === null ? t.dim : warn;
-        cv.text(p.name, x0, y, 26, t.dim, LABEL);
-        cv.text(st, x0 + 300, y, 26, c, BOLD);
-        if (reads[i]) cv.text('the car says ' + reads[i], x0 + 560, y, 22, t.dim);
+// the charge air's graph, kept until a point is taken or its size changes: { lines, held, lo, hi, mins }
+let icKey = '', icPlot = null;
+const GAP_IN_TREND_MS = 20000;
+function icTrend(hist, gx, gy, gw, gh) {
+    const rows = (hist && hist.rows) || [], key = (hist ? hist.ver : -1) + '|' + rows.length + '|' + gx + '|' + gy + '|' + gw + '|' + gh;
+    if (key === icKey) return icPlot;
+    const now0 = rows.length ? rows[rows.length - 1][0] : 0, span = clamp(rows.length ? now0 - rows[0][0] : 0, 300000, 1200000);
+    let lo = Infinity, hi = -Infinity;
+    for (const r of rows) { if (r[1] < lo) lo = r[1]; if (r[1] > hi) hi = r[1]; }
+    lo = rows.length ? Math.floor((lo - 3) / 10) * 10 : 0; hi = rows.length ? Math.max(lo + 20, Math.ceil((hi + 3) / 10) * 10) : 0;
+    const X = (ms) => gx + gw - (now0 - ms) / span * gw, lines = [], held = [];
+    for (let i = 0; i < rows.length; i++) {
+        const r = rows[i], joined = i > 0 && r[0] - rows[i - 1][0] <= GAP_IN_TREND_MS;      // (the app was shut in between: a gap, not a line)
+        if (!joined) lines.push([]);
+        lines[lines.length - 1].push([X(r[0]), gy + gh - (r[1] - lo) / (hi - lo) * gh]);
+        if (joined && rows[i - 1][2]) {
+            const a = X(rows[i - 1][0]), b = X(r[0]), l = held[held.length - 1];
+            if (l && Math.abs(l[1] - a) < 0.01) l[1] = b; else held.push([a, b]);
+        }
     }
-    if (isNum(b.chargeC)) cv.text('Charge air ' + Math.round(m.f ? b.chargeC * 9 / 5 + 32 : b.chargeC) + (m.f ? '\u00B0F' : '\u00B0C'), x0, G.TOP + 78 + 3 * 58, 26, t.text, BOLD);
-    const rpmText = m.rpm == null ? 'Engine speed unknown' : m.running ? 'Engine running \u00B7 ' + Math.round(m.rpm) + ' rpm' : 'Engine off \u00B7 needs over ' + (m.minRpm || 500) + ' rpm';
-    // In Sport: which driving mode the car is in, and what that means here
-    const sportText = !m.follow ? '' : ' \u00B7 In Sport: ' + (m.sport === null || m.sport === undefined ? 'waiting for the driving mode' : m.drive + (m.sport ? ', Max' : ', left to the car'));
-    cv.text(m.blocked ? 'Stop all is on' : m.off ? 'Switch on "Intercooler control" in Settings to use the buttons (and switch it off in Engine Config: only one app can hold it)' : rpmText + sportText, W / 2, bottom - 108, 16, m.blocked ? warn : t.dim, CENTER_PLAIN);
-    noteLine(cv, t, m, bottom);
+    icKey = key; icPlot = { lines, held, lo, hi, mins: Math.round(span / 60000) };
+    return icPlot;
+}
+
+/** Text on one line where it fits w px, else on two of about the same length. */
+function wrap2(cv, text, x, y, size, w, c) {
+    let a = String(text), b = '';
+    if (cv.textWidth(a, size, BOLD) > w) {
+        const mid = a.length / 2, after = a.indexOf(' ', Math.floor(mid)), before = a.lastIndexOf(' ', Math.floor(mid));
+        const at = after < 0 || (before > 0 && mid - before < after - mid) ? before : after;
+        if (at > 0) { b = a.slice(at + 1); a = a.slice(0, at); }
+    }
+    cv.text(a, x, b ? y : y + 14, size, c, CENTER_BOLD);
+    if (b) cv.text(b, x, y + 27, size, c, CENTER_BOLD);
+}
+
+/**
+ * Intercooler (intercool.js), laid out as the Cooling page: the three parts Max drives with what the car says of
+ * each, the air it is all for with its trend (shaded where Max was held), and on the right what is going on and
+ * the buttons. m = intercool.js view() with off, f, m (a steady clock, ms), back and hist (main.js).
+ */
+function drawIntercool(cv, G, t, m, act) {
+    const base = G.pageBottom(cv), room = base - G.BOTTOM, half = Math.round(room / 2);
+    const on = !!m.active, ice = t.accent2 || '#81c4ff', b = m.back || {}, F = !!m.f, unit = F ? '\u00B0F' : '\u00B0C';
+    const deg = (v) => (isNum(v) ? Math.round(F ? v * 9 / 5 + 32 : v) + unit : '--');
+    const amp = (v) => (isNum(v) ? v.toFixed(1) + ' A' : '');
+
+    // the three parts
+    G.panel(cv, t, 24, G.TOP, 880, 225 + half, 'What Max runs');
+    const ty = G.TOP + 58, th = 225 + half - 58 - 18, parts = m.parts || [];
+    const open = Cooling.flapOpen(b.flapDeg), drive = first(b.pumpPct, b.pumpSpeed), fan = isNum(b.fanPct) ? b.fanPct : null;
+    const word = (v, least) => (v === null ? '--' : v > least ? Math.round(v) + ' %' : 'Off');
+    if (parts[0]) partTile(cv, G, t, 48, ty, th, parts[0], 'flap', open === null ? '--' : open < 3 ? 'Shut' : open > 97 ? 'Open' : Math.round(open) + ' % open', open !== null && open > 5, '', open, m.m);
+    if (parts[1]) partTile(cv, G, t, 332, ty, th, parts[1], 'pump', word(drive, 5), drive !== null && drive > 5, amp(b.pumpAmp), drive, m.m);
+    if (parts[2]) partTile(cv, G, t, 616, ty, th, parts[2], 'fan', word(fan, 1), fan !== null && fan > 1, '', fan, m.m);
+
+    // the air
+    const Y0 = G.TOP + 242 + half;
+    G.panel(cv, t, 24, Y0, 880, 225 - half, 'Intercooler and air');
+    const cell = (col, rowN, label, value) => {
+        const cx = 48 + col * 212, cy = Y0 + 82 + rowN * (74 + Math.round(half / 2));
+        cv.text(label, cx, cy, 19, t.dim, LABEL);
+        cv.text(value, cx, cy + 34, 30, value === '--' ? t.dim : t.text, BOLD);
+    };
+    cell(0, 0, 'Charge air', deg(b.chargeC));
+    cell(1, 0, 'Intake air', deg(b.intakeC));
+    cell(0, 1, 'Intercooler coolant', deg(b.coolantC));
+    cell(1, 1, 'Outside', deg(b.outsideC));
+    const gx = 540, gw = 340, gy = Y0 + 58, gh = base - Y0 - 58 - 44, line = t.oil || t.accent, tr = icTrend(m.hist, gx, gy, gw, gh);
+    cv.fillRect(gx, Y0 + 28, 22, 4, line); cv.text('Charge air', gx + 30, Y0 + 37, 20, t.dim, BOLD);
+    cv.fillRect(gx + 170, Y0 + 22, 22, 16, G.withAlpha(ice, 0.35)); cv.text('Max held', gx + 200, Y0 + 37, 20, t.dim, BOLD);
+    for (const h of tr.held) cv.fillRect(h[0], gy, h[1] - h[0], gh, G.withAlpha(ice, 0.16));
+    cv.fillRect(gx, gy, gw, 1, G.withAlpha(t.tick, 0.25));
+    cv.fillRect(gx, gy + gh, gw, 1, G.withAlpha(t.tick, 0.5));
+    if (tr.lines.length) {
+        cv.text(deg(tr.hi), gx - 10, gy + 7, 17, t.dim, RIGHT); cv.text(deg(tr.lo), gx - 10, gy + gh + 5, 17, t.dim, RIGHT);
+        for (const l of tr.lines) if (l.length > 1) cv.polyline(l, 3, line);
+        cv.text('last ' + tr.mins + ' min', gx + gw, gy + gh + 24, 17, t.dim, RIGHT);
+    } else cv.text('Fills in while this app is open', gx + gw / 2, gy + gh / 2 + 7, 20, t.dim, { align: 'center' });
+
+    // what is going on
+    G.panel(cv, t, 928, G.TOP, 648, 468, null);
+    const known = m.sport !== null && m.sport !== undefined;
+    let st, col;
+    if (m.blocked) { st = 'Stop all is on'; col = t.warn; }
+    else if (on) { st = 'Max cooling'; col = ice; }
+    else if (m.off) { st = 'Switched off'; col = t.dim; }
+    else if (m.busy) { st = 'Asking the engine unit'; col = t.text; }
+    else if (m.follow && m.running && !m.sport) { st = known ? 'Waiting for Sport' : 'Waiting for the driving mode'; col = t.text; }
+    else { st = 'Left to the car'; col = t.text; }
+    cv.roundRect(952, 62, 600, 54, 10, G.withAlpha(col, on ? 0.28 : 0.16));
+    cv.text(st, 1252, 100, st.length > 18 ? 26 : 32, col, CENTER_LABEL);
+    const row = (y, label, value, c) => {
+        cv.text(label, 952, y, 22, t.dim, LABEL);
+        cv.text(value, 1552, y + 1, 28, c || (value === '--' ? t.dim : t.text), RIGHT_BOLD);
+    };
+    row(156, 'Engine', !isNum(m.rpm) ? '--' : m.running ? Math.round(m.rpm) + ' rpm' : 'Off');
+    row(192, 'Driving mode', m.drive || '--');
+    row(228, 'Max in Sport', !m.follow ? 'Off' : on ? 'On, Max now' : 'On, left to the car', m.follow && on ? ice : !m.follow ? t.dim : null);
+    const over = isNum(b.chargeC) && isNum(b.outsideC) ? b.chargeC - b.outsideC : null;
+    row(264, 'Charge air over outside', over === null ? '--' : (over >= 0 ? '+' : '') + Math.round(F ? over * 9 / 5 : over) + unit);
+    // the last thing that happened, or how to switch it on
+    const note = m.off && !on ? 'Switch on "Intercooler control" in Settings, and switch it off in Engine Config' : m.note;
+    if (note) wrap2(cv, note, 1252, 304, 20, 596, m.off && !on ? t.dim : m.noteType === 'warn' ? t.warn : m.noteType === 'go' ? GO : t.dim);
+
     // OEM stays pressable while Max is being sent: it stops the send and hands back
-    buttonRow(cv, G, t, [['Max', act.icMax, on && !m.follow], ['OEM', act.icOem, !on && !m.follow, true], ['In Sport', act.icSport, !!m.follow]], bottom, 236, m.busy || m.off, 'ic');
+    const bh = 62 + Math.min(14, Math.round(room / 6)), y2 = base - G.MARGIN - bh, y1 = y2 - 14 - bh, busy = !!(m.busy || m.off);
+    const button = (i, x, y, w, label, run, sel, free) => {
+        const o = { key: 'ic' + i, busy: busy && !free };
+        if (sel) { o.color = t.crit; o.primary = true; }
+        G.button(cv, t, x, y, w, bh, label, run || (() => {}), o);
+    };
+    button(0, 952, y1, 293, 'Max', act.icMax, on && !m.follow);
+    button(1, 1259, y1, 293, 'OEM', act.icOem, !on && !m.follow, true);
+    button(2, 952, y2, 600, 'In Sport', act.icSport, !!m.follow);
 }
 
-module.exports = { draw, drawCooling, drawIntercool, coolingMoves, W, H };
+/** Does anything on the Intercooler page turn (the pump, the fan)? If not, a frame is only due when a figure changes. */
+function intercoolMoves(m) {
+    const b = (m && m.back) || {}, drive = first(b.pumpPct, b.pumpSpeed);
+    return (drive !== null && drive > 5) || (isNum(b.fanPct) && b.fanPct > 1);
+}
+
+module.exports = { draw, drawCooling, drawIntercool, coolingMoves, intercoolMoves, W, H };

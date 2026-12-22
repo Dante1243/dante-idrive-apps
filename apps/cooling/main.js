@@ -41,8 +41,8 @@ const DEMO_AFTER_MS = 6000;          // demo "auto": no car at all this long aft
 const TICK_MS = 500;                 // the Intercooler's hold, In Sport, its hand-back when the engine stops
 const TREND_MS = 5000, TREND_KEEP = 240;
 const IDLE_DRAW_MS = 400;            // a page that stands still is drawn again this often all the same
-// what the Intercooler tab shows of the engine unit's readings next to its buttons
-const IC_KEYS = ['flap', 'icPump', 'icSpd', 'icAmp', 'fan', 'charge'];
+// what the Intercooler tab shows of the engine unit's readings
+const IC_KEYS = ['flap', 'icPump', 'icSpd', 'icAmp', 'fan', 'charge', 'intake', 'icTemp'];
 // petrol: kg/h of fuel to kW of heat (42.5 MJ/kg), and the engine's own losses where the unit gives no fuel figure
 const KW_PER_KGH = 42.5e6 / 3600 / 1000, LITRES = 2.0;
 
@@ -163,9 +163,17 @@ mgu.run({
         const hist = { ver: 0, rows: [] };
         const demoHist = { ver: 0, rows: [] };
         for (let i = 0; i < 120; i++) demoHist.rows.push([i * TREND_MS, Math.min(96, 30 + i * 0.9), i < 70 ? null : 70 + Math.min(8, (i - 70) * 0.3)]);
+        // ... and the charge air's, with whether Max was held: while a page is read
+        const icHist = { ver: 0, rows: [] }, demoIcHist = { ver: 0, rows: [] };
+        for (let i = 0; i < 120; i++) demoIcHist.rows.push([i * TREND_MS, i < 50 ? 44 + i * 0.16 : 52 - 11 * (1 - Math.exp((50 - i) / 18)), i >= 50]);
         const trendTimer = setInterval(() => {
-            if (!isNum(v.coolant)) return;
             const m = mono(), x = readings.values(m);
+            if (isNum(x.charge)) {
+                icHist.rows.push([m, x.charge, !!ic.active]);
+                while (icHist.rows.length > TREND_KEEP) icHist.rows.shift();
+                icHist.ver++;
+            }
+            if (!isNum(v.coolant)) return;
             hist.rows.push([m, v.coolant, x.radOut]);
             while (hist.rows.length > TREND_KEEP) hist.rows.shift();
             hist.ver++;
@@ -191,17 +199,22 @@ mgu.run({
             const x = demo ? demoX(m) : readings.values(m);
             const d = demo ? DEMO_D : { rpm: st.rpm(), coolant: v.coolant, torque: v.torque, ambient: v.ambient };
             const cool = { d, x, f: settings.get('tempUnit') === 'f', m, hist: demo ? demoHist : hist, heat: null };
-            const moves = page === 0 && UI.coolingMoves(cool);
+            let moves;
             // The frame only when there is something new: all the page is drawn from goes in one line (sig), and the
             // page is drawn again when that line has changed, or while something on it turns. A new figure shows in
             // the very next frame; a picture that stands is not worked out 60 times a second.
             let iv = null, sig;
-            if (page === 0) sig = ['c', demo, d.rpm, d.coolant, d.torque, d.ambient, demo ? '' : readings.ver, cool.f, cool.hist.ver, ic.active].join('|');
-            else {
+            if (page === 0) {
+                moves = UI.coolingMoves(cool);
+                sig = ['c', demo, d.rpm, d.coolant, d.torque, d.ambient, demo ? '' : readings.ver, cool.f, cool.hist.ver, ic.active].join('|');
+            } else {
                 iv = ic.view();
                 iv.off = !ic.enabled; iv.f = cool.f;
-                iv.back = { flapDeg: x.flap, pumpPct: x.icPump, pumpSpeed: x.icSpd, pumpAmp: x.icAmp, fanPct: x.fan, chargeC: x.charge };
-                sig = 'i|' + demo + '|' + JSON.stringify(iv);
+                iv.back = { flapDeg: x.flap, pumpPct: x.icPump, pumpSpeed: x.icSpd, pumpAmp: x.icAmp, fanPct: x.fan, chargeC: x.charge, intakeC: x.intake, coolantC: x.icTemp, outsideC: d.ambient };
+                const h = demo ? demoIcHist : icHist;
+                sig = 'i|' + demo + '|' + h.ver + '|' + JSON.stringify(iv);
+                iv.hist = h; iv.m = m;                             // (the clock only turns the pump and the fan: not in the line)
+                moves = UI.intercoolMoves(iv);
             }
             if (!force && !moves && sig === drawnSig && m >= flashUntil && m - drawnAt < IDLE_DRAW_MS) return null;
             force = false; drawnSig = sig; drawnAt = m;

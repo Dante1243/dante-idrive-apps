@@ -306,10 +306,10 @@ const checks = [
         assert(t.some((s) => / kW$/.test(s) && s !== '-- kW'), 'the heat estimate from the unit\'s fuel flow');
         assert.deepStrictEqual(car.sent, [], 'the Cooling tab only reads');
         // the Intercooler tab: only its few read-backs are asked, and its buttons are there
-        car.reads.length = 0; await car.tab(1); await car.run(6000);
+        car.reads.length = 0; await car.tab(1); await car.run(12000); car.rpm(2100); await car.run(100);
         // (6506 was refused twice on the Cooling tab: left alone)
-        assert.deepStrictEqual(car.reads.slice().sort().filter((d, i, a) => a.indexOf(d) === i), ['40E7', '5594', '58D3', '59D4'], 'its own read-backs, and none of the Cooling tab\'s');
-        ['Flaps', 'Intercooler pump', 'Fan', 'OEM', 'the car says at 40\u00B0'].forEach((s) => assert(car.texts.indexOf(s) >= 0, s + ' not among: ' + car.texts.join(' | ')));
+        assert.deepStrictEqual(car.reads.slice().sort().filter((d, i, a) => a.indexOf(d) === i), ['40E7', '5594', '560F', '580F', '58D3', '59D4'], 'its own read-backs, and none of the Cooling tab\'s');
+        ['Flaps', 'Intercooler pump', 'Fan', 'OEM', '44 % open', '60 %', '2.4 A', '40 %', '39\u00B0C', '36\u00B0C', '40\u00B0C', '22\u00B0C', '+17\u00B0C', '2100 rpm'].forEach((s) => assert(car.texts.indexOf(s) >= 0, s + ' not among: ' + car.texts.join(' | ')));
         // Fahrenheit
         car.settings.set('tempUnit', 'f'); await car.tab(0); await car.run(200);
         assert(car.texts.indexOf('in 205\u00B0F') >= 0, car.texts.join(' | '));
@@ -330,9 +330,25 @@ const checks = [
         car.has['5594'] = [0x0F, 0xA0]; await car.run(6000);
         const moving = await car.run(1600);
         assert.strictEqual(moving, 100, 'the fan turning: every frame, ' + moving + ' of 100');
-        // the Intercooler tab stands still too, and a press is drawn at once
+        // the Intercooler tab the same: every frame while its fan or pump turns, else it stands
         await car.tab(1); await car.run(6000);
+        assert.strictEqual(await car.run(1600), 100, 'the Intercooler tab, its fan turning');
+        car.has['5594'] = [0x00, 0x00]; await car.run(6000);
         const idle2 = await car.run(4000); assert(idle2 <= 4000 / 400 + 3, 'the Intercooler tab: ' + idle2 + ' frames in 4 s');
+    }],
+    ['the charge air\'s trend: shaded where Max was held, broken where the app was shut in between, its scale round the figures', () => {
+        const UI = require(path.join(APP, 'ui.js')), G = require(path.join(KIT, 'gauges')), t = themes.theme('m_tricolour');
+        const lines = [], texts = [], rects = [], cv = new Recorder(1600, 520, { textScale: 1 }); cv.own = true; cv.extra = 0;
+        const pl = cv.polyline.bind(cv), tx = cv.text.bind(cv), fr = cv.fillRect.bind(cv);
+        cv.polyline = (p, ...a) => { lines.push(p); return pl(p, ...a); }; cv.text = (s, ...a) => { texts.push(String(s)); return tx(s, ...a); };
+        cv.fillRect = (x, y, w, h, c) => { rects.push([x, y, w, h]); return fr(x, y, w, h, c); };
+        const rows = []; for (let i = 0; i < 60; i++) if (i < 20 || i >= 30) rows.push([i * 5000, i < 40 ? 48 : 38, i >= 40]);
+        UI.draw(cv, G, t, { pages: ['Cooling', 'Intercooler'], page: 'Intercooler', intercool: { parts: [], back: {}, hist: { ver: 77, rows }, m: 0 } }, {});
+        assert.deepStrictEqual(lines.map((l) => l.length), [20, 30], 'two stretches, no line across the gap');
+        lines.forEach((l) => l.forEach((p) => assert(p[0] >= 539.9 && p[0] <= 880.1 && p[1] > 300 && p[1] < 500, 'inside the graph: ' + p)));
+        assert(texts.indexOf('60\u00B0C') >= 0 && texts.indexOf('30\u00B0C') >= 0, texts.join(' | '));
+        const held = rects.filter((r) => r[3] > 100); assert.strictEqual(held.length, 1, 'one shaded stretch');
+        assert(Math.abs(held[0][0] + held[0][2] - 880) < 0.01 && held[0][2] > 90 && held[0][2] < 120, 'the last 95 s of 5 min: ' + held[0]);
     }],
     ['the Intercooler from the screen: Off shows why, On: Max, OEM and In Sport as in Engine Config, the read-backs beside them', async () => {
         const car = await open(await boot({ demo: 'off' }, G20));
@@ -345,16 +361,16 @@ const checks = [
         assert(car.texts.indexOf('Needs the engine running') >= 0, car.texts.join(' | '));
         car.rpm(880); await car.press('ic0'); car.rpm(881); await car.run(300);
         assert.deepStrictEqual(car.sent.filter((s) => MAX.indexOf(s) >= 0), MAX);
-        assert(car.texts.indexOf('MAX') >= 0 && car.texts.indexOf('accepted') >= 0, car.texts.join(' | '));
+        assert(car.texts.indexOf('Max cooling') >= 0 && car.texts.indexOf('Accepted') >= 0, car.texts.join(' | '));
         car.sent.length = 0; await car.press('ic1'); await car.run(200);
-        assert(car.sent.indexOf('2F610C00') >= 0 && car.texts.indexOf('OEM') >= 0);
+        assert(car.sent.indexOf('2F610C00') >= 0 && car.texts.indexOf('Left to the car') >= 0, car.texts.join(' | '));
         // a pressed button is lit for a moment: every frame drawn meanwhile
         await car.run(1000); await car.press('ic1'); assert.strictEqual(await car.run(160), 10, 'lit');
         // In Sport, in Comfort: waits; the bar's buttons (where the HMI draws the screen) do the same
         car.say('statusFESVehicleDynamicSwitchHMI', { actualValueModeDrivingExperience: 'COMFORT_PLUS' });
         await car.clicks.BTN_SPORT(); await turns(40); await car.run(200);
         assert.strictEqual(car.set.intercoolSport, 'on');
-        assert(car.texts.some((s) => /In Sport: Comfort Plus, left to the car/.test(s)), car.texts.join(' | '));
+        ['Comfort Plus', 'On, left to the car'].forEach((s) => assert(car.texts.indexOf(s) >= 0, s + ' not among: ' + car.texts.join(' | ')));
         // Stop all: Max and In Sport do nothing, OEM does
         car.panic(true); await turns(20); car.sent.length = 0;
         assert.strictEqual(car.clicks.BTN_MAX(), null); await car.clicks.BTN_OEM(); await turns(20);
